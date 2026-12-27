@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Fix Moto ETA</title>
+<body style="font:20px sans-serif;padding:24px">
+<p id="m">Getting fresh files...</p>
+<script>
+const get = f => fetch(f, { cache: 'reload' }).then(r => r.text());
+Promise.all(['config.js', 'app.js', 'index.html', './'].map(get)).then(([c]) => {
+  const k = /'(AIza[\w-]+)';/.exec(c);
+  m.innerHTML = (k ? 'Fresh files loaded. Key ends in ' + k[1].slice(-4) : 'Key line is broken') + '<p><a href="./">Open Moto ETA</a>';
+}).catch(e => m.textContent = 'Failed: ' + e);
+</script>
