@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Location test</title>
+<body style="font:20px sans-serif;padding:24px">
+<button id="b" style="font:inherit;padding:16px">Test my location</button>
+<p id="m"></p>
+<script>
+b.onclick = () => {
+  m.textContent = 'Asking...';
+  navigator.geolocation.getCurrentPosition(
+    () => m.textContent = 'Location works',
+    e => m.textContent = 'Error ' + e.code + ': ' + (['', 'blocked for this site', 'phone could not find location', 'took too long'][e.code]) + ' (' + e.message + ')',
+    { timeout: 20000 });
+};
+</script>
