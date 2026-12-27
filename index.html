@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="description" content="Motorcycle ETAs with lane splitting and live traffic.">
+<title>Moto ETA</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#1f2124">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&display=swap">
+<style>
+:root{color-scheme:dark;--ground:#0e1013;--panel:#1f2124;--field:#2d3034;--rule:#3c4045;--ink:#f1f3f4;--soft:#b3b8be;--blue:#4285f4;--sky:#a8c7fa;--sheet:0px;
+--t:env(safe-area-inset-top,0px);--b:env(safe-area-inset-bottom,0px);--l:env(safe-area-inset-left,0px);--r:env(safe-area-inset-right,0px)}
+*{box-sizing:border-box;min-width:0;-webkit-tap-highlight-color:transparent}
+[hidden]{display:none!important}
+html,body{margin:0;width:100%;height:100vh;height:100dvh;overflow:hidden;overscroll-behavior:none;background:var(--ground)}
+body{position:fixed;inset:0;color:var(--ink);font:16px/1.45 Roboto,system-ui,sans-serif;-webkit-text-size-adjust:100%}
+button,input{font:inherit;color:inherit}
+button{border:0;background:none;padding:0;cursor:pointer;touch-action:manipulation;user-select:none;-webkit-user-select:none}
+:focus-visible{outline:3px solid var(--sky);outline-offset:2px}
+svg.i{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.tap{width:48px;height:48px;display:grid;place-items:center;border-radius:50%;flex:none}
+
+/* The map ends where the sheet begins, so Google's logo and terms stay visible. */
+#map{position:absolute!important;inset:0 0 var(--sheet);background:#17191d;touch-action:none;z-index:0}
+
+#top{position:absolute;z-index:3;top:calc(var(--t) + 12px);left:calc(var(--l) + 12px);right:calc(var(--r) + 12px);max-width:460px}
+#bar{display:flex;align-items:center;height:56px;padding:0 4px;border-radius:28px;background:var(--panel);box-shadow:0 2px 10px #000a;margin:0}
+#bar:focus-within{outline:2px solid var(--sky)}
+#q{flex:1;height:56px;border:0;background:none;font-size:18px;outline:0;padding:0;appearance:none}
+#q::placeholder{color:var(--soft)}
+#q::-webkit-search-cancel-button{display:none}
+#gear{border-inline-start:1px solid var(--rule);border-radius:0 28px 28px 0}
+#list{margin:8px 0 0;padding:8px 0;list-style:none;background:var(--panel);border-radius:20px;box-shadow:0 2px 10px #000a;max-height:min(420px,48dvh);overflow-y:auto;overscroll-behavior:contain;touch-action:pan-y}
+#list button{display:flex;align-items:center;gap:14px;width:100%;min-height:56px;padding:8px 16px;text-align:start}
+#list button:hover,#list button:focus-visible{background:var(--field);outline-offset:-3px}
+#list svg{color:var(--soft)}
+#list span{flex:1}
+#list b,#list small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#list b{font-weight:500}#list small,#list i{color:var(--soft);font-size:14px;font-style:normal}
+#list p{margin:0;padding:10px 16px;color:var(--soft)}
+
+
+#locate{position:absolute;z-index:2;right:calc(var(--r) + 16px);bottom:calc(max(var(--sheet),var(--b)) + 16px);width:56px;height:56px;border-radius:50%;background:var(--panel);box-shadow:0 2px 10px #000a;display:grid;place-items:center;transition:bottom .2s}
+#locate.on{color:var(--sky)}
+#toast{position:absolute;z-index:2;left:calc(var(--l) + 16px);right:calc(var(--r) + 88px);bottom:calc(max(var(--sheet),var(--b)) + 26px);max-width:400px;padding:12px 16px;border-radius:12px;background:var(--ink);color:#1f2124;font-size:15px;box-shadow:0 2px 10px #000a}
+
+#sheet{position:absolute;z-index:4;left:0;right:0;bottom:0;background:var(--panel);border-radius:24px 24px 0 0;box-shadow:0 -2px 14px #000a;padding:0 calc(var(--r) + 20px) calc(var(--b) + 16px) calc(var(--l) + 20px);animation:up .28s ease-out}
+@keyframes up{from{transform:translateY(100%)}}
+#grip{touch-action:none;cursor:grab}
+#handle{display:grid;place-items:center;width:100%;height:44px;touch-action:none;margin-bottom:-10px}
+#handle::before{content:"";width:40px;height:5px;border-radius:3px;background:#7a8087}
+#routes{display:grid;gap:4px;margin:0 -10px;max-height:44dvh;overflow-y:auto;overscroll-behavior:contain;touch-action:pan-y}
+#routes button{display:flex;justify-content:space-between;gap:12px;min-height:64px;padding:8px 12px;border-radius:14px;border:2px solid transparent;text-align:start}
+#routes button[aria-pressed=true]{background:var(--field);border-color:var(--blue)}
+#routes button:focus-visible{outline-offset:-4px}
+#routes span:first-child{flex:1}
+#routes span:last-child{flex:none;text-align:end}
+#routes b,#routes span>small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#routes b{font-size:24px;line-height:1.2;font-weight:700}
+#routes span:last-child b{font-size:16px;line-height:29px;font-weight:400;color:var(--soft)}
+#routes small{font-size:14px;font-weight:400;color:var(--soft)}
+#routes span:last-child>small{color:var(--sky);font-weight:500}
+#act{display:flex;gap:10px;margin-top:14px}
+#go{flex:1;height:54px;border-radius:27px;background:var(--sky);color:#062e6f;font-size:18px;font-weight:700}
+#steps{height:0;overflow-y:auto;overscroll-behavior:contain;touch-action:pan-y;transition:height .25s}
+#steps.drag{transition:none}
+#steps ol{list-style:none;margin:14px 0 0;padding:0}
+#steps button{display:flex;gap:16px;align-items:center;width:100%;min-height:60px;padding:10px 0;text-align:start;border-top:1px solid var(--rule)}
+#steps button:focus-visible{outline-offset:-3px}
+#steps span{flex:1}#steps small{display:block;color:var(--soft);font-size:14px}
+#wait{margin:0;padding:6px 0 10px;font-size:18px}
+#retry{height:48px;padding:0 24px;border-radius:24px;background:var(--field);font-weight:500}
+
+#moto-settings{position:fixed;inset:auto 0 0;width:100%;max-width:520px;max-height:88dvh;margin:0 auto;border:0;border-radius:24px 24px 0 0;background:var(--panel);color:var(--ink);padding:12px calc(var(--r) + 20px) calc(var(--b) + 20px) calc(var(--l) + 20px);overflow-y:auto;overscroll-behavior:contain;touch-action:pan-y}
+#moto-settings[open]{animation:up .25s ease-out}
+#moto-settings::backdrop{background:#000a}
+.head{display:flex;align-items:center;justify-content:space-between}
+.head h2{margin:0;font-size:24px}
+#done{height:48px;padding:0 20px;border-radius:24px;color:var(--sky);font-weight:700}
+#moto-settings section{margin:14px 0 0}
+.lab{font-weight:500;text-align:start;margin-bottom:6px;display:block}
+.top{display:flex;justify-content:space-between;align-items:baseline}
+.top output{font-size:22px;font-weight:700;color:var(--sky)}
+input[type=range]{width:100%;height:44px;margin:0;accent-color:var(--sky);touch-action:pan-y}
+.ends{display:flex;justify-content:space-between;color:var(--soft);font-size:14px}
+.note{color:var(--soft);font-size:14px;font-weight:400;margin:14px 0 0}
+
+.spot{position:absolute;left:0;top:0;pointer-events:none}
+.me,.from{position:absolute;left:-11px;top:-11px;width:22px;height:22px;border-radius:50%}
+.me{background:var(--blue);border:3px solid #fff;box-shadow:0 1px 5px #000}
+.me::before{content:"";position:absolute;inset:-17px;border-radius:50%;background:var(--blue);opacity:.35;animation:pulse 2s ease-out infinite}
+.from{background:#17191c;border:5px solid #fff;box-shadow:0 1px 5px #000}
+.pin{position:absolute;left:-18px;top:-44px}
+@keyframes pulse{from{transform:scale(.35);opacity:.6}to{transform:scale(1.2);opacity:0}}
+.from i{position:absolute;inset:0;border-radius:50%;background:#17191c;border:5px solid #fff;box-shadow:0 1px 5px #000}
+@media(min-width:720px){#map{bottom:0}#sheet{left:12px;right:auto;bottom:36px;width:460px;border-radius:24px}#toast,#locate{bottom:36px}}
+@media(max-height:480px){#act{margin-top:8px}}
+@media(prefers-reduced-motion:reduce){*,*::before{animation:none!important;transition:none!important}.me::before{opacity:.25}}
+</style>
+</head>
+<body>
+<div id="map" aria-label="Map"></div>
+
+<div id="top">
+  <form id="bar" role="search">
+    <button type="button" id="back" class="tap" aria-label="Search"></button>
+    <input id="q" type="search" placeholder="Where to?" aria-label="Where to?" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search">
+    <button type="button" id="clear" class="tap" aria-label="Clear search" hidden><svg class="i" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    <button type="button" id="gear" class="tap" aria-label="Moto Settings"><svg class="i" viewBox="0 0 24 24"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/></svg></button>
+  </form>
+  <ul id="list" hidden></ul>
+</div>
+
+<div id="toast" role="status" hidden></div>
+<button id="locate" aria-label="Center on my location"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2" fill="currentColor"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg></button>
+
+<section id="sheet" aria-label="Trip" hidden>
+  <div id="grip">
+    <button id="handle" aria-label="Show or hide steps"></button>
+    <p id="wait" role="status"></p>
+    <button id="retry" hidden>Try again</button>
+  </div>
+  <div id="routes" role="group" aria-label="Routes"></div>
+  <div id="act"><button id="go" aria-expanded="false" aria-controls="steps">Start</button></div>
+  <div id="steps"><ol></ol></div>
+</section>
+
+<dialog id="moto-settings" aria-labelledby="set-title">
+  <div class="head"><h2 id="set-title">Moto Settings</h2><button id="done">Done</button></div>
+  <section>
+    <div class="top"><label class="lab" for="delta">My speed over traffic</label><output id="deltaOut" for="delta"></output></div>
+    <input type="range" id="delta" min="5" max="15" step="1" value="10">
+    <div class="ends"><span>+5 mph</span><span>+15 mph</span></div>
+  </section>
+  <p class="note" id="now"></p>
+  <p class="note">In traffic you top out at 85 mph. On clear freeways you go up to 90. Car time comes from Google with live traffic. Motorcycle time is an estimate, not a safe or legal speed.</p>
+</dialog>
+
+<script src="config.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
