@@ -7,16 +7,17 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <meta name="apple-mobile-web-app-title" content="Moto ETA">
-<script>
-// Like Apple Maps: light by day, dark at night, unless a look is picked in settings.
-{ let look = 'auto'; try { look = JSON.parse(localStorage.getItem('moto-eta'))?.look || 'auto'; } catch {}
-  const h = new Date().getHours();
-  document.documentElement.dataset.theme = look === 'auto' ? (h >= 7 && h < 18 ? 'light' : 'dark') : look; }
-</script>
-<link rel="stylesheet" href="style.css?v=4">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-180.png">
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#2a2b2e">
+<link rel="stylesheet" href="style.css?v=9">
 </head>
 <body data-view="home">
-<div id="map" aria-label="Map"></div>
+<div id="map" class="gmap" aria-label="Map"></div>
+<div id="ridemap" class="gmap away" aria-label="Map"></div>
 
 <section id="banner" aria-label="Next step">
   <button id="turn" aria-expanded="false" aria-controls="steps">
@@ -34,6 +35,7 @@
 <div id="toast" role="status" hidden></div>
 
 <section id="card">
+  <button id="grip" aria-label="Expand or collapse"></button>
   <div id="find">
     <form id="bar" role="search">
       <svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m16 16 5 5"/></svg>
@@ -41,6 +43,10 @@
     </form>
     <button id="cancel" class="round flat" aria-label="Close search"><svg class="i" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
     <button id="gear" class="round flat" aria-label="Menu: trips left and settings"><svg class="i" viewBox="0 0 24 24"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/></svg></button>
+  </div>
+  <div id="saved">
+    <button id="home"><svg class="i" viewBox="0 0 24 24"><path d="M4 11 12 4l8 7v9h-5v-6H9v6H4Z"/></svg><span><b>Home</b><small></small></span></button>
+    <button id="work"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="8" width="18" height="12" rx="2"/><path d="M9 8V5h6v3M3 13h18"/></svg><span><b>Work</b><small></small></span></button>
   </div>
   <ul id="list"></ul>
 
@@ -86,21 +92,17 @@
     <p class="note" id="tripsnote"></p>
     <a href="https://console.cloud.google.com/google/maps-apis/metrics" target="_blank" rel="noopener">See the exact total on Google</a>
   </div>
-  <div class="line"><label for="delta">My speed over traffic</label><output id="deltaOut" for="delta"></output></div>
-  <input type="range" id="delta" min="5" max="15" step="1" value="10">
-  <div class="line note"><span>+5 mph</span><span>+15 mph</span></div>
-  <p class="note" id="now"></p>
-  <p class="lab">Map look</p>
-  <div class="seg">
-    <label><input type="radio" name="look" id="l-auto" value="auto" checked><span>Day and night</span></label>
-    <label><input type="radio" name="look" id="l-light" value="light"><span>Light</span></label>
-    <label><input type="radio" name="look" id="l-dark" value="dark"><span>Dark</span></label>
-  </div>
-  <p class="note">In traffic you top out at 85 mph. On clear freeways you go up to 90. Car time comes from Google. Motorcycle time is an estimate, not a safe or legal speed.</p>
+  <p class="lab">Your pace</p>
+  <p class="note" id="pace"></p>
+  <p class="lab">Saved places</p>
+  <div class="place"><span><b>Home</b><small id="homeat"></small></span><button data-set="home" aria-label="Change Home">Change</button></div>
+  <div class="place"><span><b>Work</b><small id="workat"></small></span><button data-set="work" aria-label="Change Work">Change</button></div>
+  <label class="switch"><span>Traffic colors on the main map</span><input type="checkbox" id="roads" role="switch"></label>
+  <p class="note">Car time comes from Google. Motorcycle time is an estimate, not a safe or legal speed.</p>
 </dialog>
 
 <!-- Change v= after editing a file, so phones load the new copy. -->
-<script src="config.js?v=4"></script>
-<script src="app.js?v=4"></script>
+<script src="config.js?v=9"></script>
+<script src="app.js?v=9"></script>
 </body>
 </html>
