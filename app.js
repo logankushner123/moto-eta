@@ -6,31 +6,42 @@ const MILE = 1609.344, MIN = 6e4;
 const MAX_IN_TRAFFIC = 85, OPEN_BIKE = 90;
 const HIGHWAY = 55; // a clear stretch counts as open road when cars normally do this or more
 const WEIGHT = { SLOW: 1, TRAFFIC_JAM: 3 };
-const splitSpeed = (traffic, delta) => Math.max(traffic, Math.min(traffic + delta, MAX_IN_TRAFFIC));
-const LIMITS = { slow: [5, 15], street: [0, 20], open: [HIGHWAY, OPEN_BIKE] }; // mph over traffic, percent over normal on regular roads, mph on open freeway
+// The rider's pace is kept per traffic speed. Up to 60 it's mph over traffic, from 60 up it's their own speed in mph.
+// Regular roads use a percent over normal, since red lights make "normal" very slow downtown.
+const BANDS = {
+  crawl: { to: 15, start: 10, min: 0, max: 25, name: 'Under 15' },
+  slow: { to: 35, start: 10, min: 0, max: 25, name: '15 to 35' },
+  mid: { to: 60, start: 10, min: 0, max: 25, name: '35 to 60' },
+  fast: { to: 70, start: OPEN_BIKE, min: HIGHWAY, max: OPEN_BIKE, name: '60 to 70' },
+  top: { to: Infinity, start: OPEN_BIKE, min: HIGHWAY, max: OPEN_BIKE, name: 'Over 70' },
+  street: { start: 6, min: 0, max: 20 },
+};
+const OWN = { fast: true, top: true }; // bands that hold a speed, not an amount over traffic
+const bandFor = traffic => Object.keys(BANDS).find(k => traffic < BANDS[k].to) || 'top';
 
 // Times each part of the route by car and by motorcycle.
 // Google says where it is slow, but not the speed there. So the trip's delay is spread over the
 // slow stretches (jams get 3 times the weight), which gives a traffic speed for each one.
 // For future times Google gives only the total delay. Then traffic is assumed to run at half the
 // normal speed, on as much of the road as it takes to add up to that delay.
-// pace.slow is how much faster than traffic the rider goes, pace.street is what percent
-// faster than normal they go on regular roads (a percent, since red lights make normal very slow downtown), and pace.open is their open freeway speed.
+// pace(band) gives the rider's number for a band.
 function estimate(trip, pace) {
-  const delta = pace.slow;
+  const street = 1 + pace('street') / 100;
   const free = trip.parts.reduce((t, p) => t + p.hours, 0), delay = trip.car / 60 - free;
   const total = trip.parts.reduce((t, p) => t + p.hours * (WEIGHT[p.kind] || 0), 0);
   const k = total ? Math.max(0, delay) / total : 0;
   const guess = trip.future && !total && delay > 0 ? Math.min(.9, delay / free) : 0;
   const split = (miles, hours, times) => { // a slow stretch
-    const traffic = miles / (hours * times);
-        // Off the freeway, passing traffic never means going faster than the rider's usual pace on that road.
-    const normal = miles / hours, top = normal < HIGHWAY ? normal * (1 + pace.street / 100) : MAX_IN_TRAFFIC;
-    return { car: hours * times, moto: miles / Math.min(splitSpeed(traffic, delta), Math.max(top, traffic)) };
+    const traffic = miles / (hours * times), normal = miles / hours, k = bandFor(traffic), p = pace(k);
+    let mph = Math.min(MAX_IN_TRAFFIC, OWN[k] ? Math.min(p, traffic + 15) : traffic + p);
+    // Off the freeway, passing traffic never means going faster than the rider's usual pace on that road.
+    if (normal < HIGHWAY) mph = Math.min(mph, normal * street);
+    return { car: hours * times, moto: miles / Math.max(mph, traffic) };
   };
   const clear = (miles, hours) => {
-    if (miles / hours < HIGHWAY) return { car: hours, moto: hours / (1 + pace.street / 100) };
-    return { car: hours, moto: Math.min(hours, miles / pace.open) };
+    const normal = miles / hours;
+    if (normal < HIGHWAY) return { car: hours, moto: hours / street };
+    return { car: hours, moto: miles / pace(normal < 70 ? 'fast' : 'top') };
   };
   const segs = trip.parts.map(p => {
     let t;
@@ -39,7 +50,10 @@ function estimate(trip, pace) {
       const s = split(p.miles * guess, p.hours * guess, 1 + delay / (free * guess)), c = clear(p.miles * (1 - guess), p.hours * (1 - guess));
       t = { car: s.car + c.car, moto: s.moto + c.moto };
     } else t = clear(p.miles, p.hours);
-    return { a: p.a, b: p.b, type: WEIGHT[p.kind] ? (p.miles / p.hours >= HIGHWAY || p.miles / t.car + LIMITS.slow[1] <= p.miles / p.hours ? 'slow' : '') : p.miles / p.hours >= HIGHWAY ? 'open' : 'street', normal: p.miles / p.hours, traffic: p.miles / t.car, ...t };
+    const normal = p.miles / p.hours, traffic = p.miles / t.car, fast = normal >= HIGHWAY;
+    // Which band riding here teaches. On a regular road with barely slow traffic the road sets the pace, so it teaches nothing.
+    const band = !WEIGHT[p.kind] ? (fast ? (normal < 70 ? 'fast' : 'top') : 'street') : fast || traffic + 15 <= normal ? bandFor(traffic) : '';
+    return { a: p.a, b: p.b, band, normal, traffic, ...t };
   });
   // Any delay with no slow stretch to blame is stops, and the bike waits too.
   const rest = trip.car / 60 - segs.reduce((t, s) => t + s.car, 0);
@@ -125,13 +139,21 @@ $('roads').checked = !!prefs.roads;
 let recent = load('moto-eta-places');
 recent = Array.isArray(recent) ? recent.filter(p => p?.id && p.name) : [];
 
-/* The rider's pace. It starts at +10 in traffic, 6% over normal on regular roads and 90 on open freeway, then moves toward how they really ride. */
-const learned = { slow: { v: 10, t: 0 }, street: { v: 6, t: 0 }, open: { v: OPEN_BIKE, t: 0 } };
-for (const k in learned) { const p = prefs.pace?.[k]; if (Number.isFinite(p?.v) && p.t >= 0) learned[k] = { v: p.v, t: p.t }; }
-const pace = () => {
-  const o = {};
-  for (const k in LIMITS) o[k] = Math.round(Math.max(LIMITS[k][0], Math.min(LIMITS[k][1], learned[k].v)));
-  return o;
+/* The rider's pace has two parts: their usual number for each band, learned over many rides, and how much
+   faster or slower than usual they're riding today. "Today" moves fast, and starts over after 3 hours without riding. */
+const learned = { bands: {}, today: {} };
+const okNum = p => Number.isFinite(p?.v) && p.t >= 0;
+for (const k in BANDS) learned.bands[k] = okNum(prefs.pace?.bands?.[k]) ? prefs.pace.bands[k] : { v: BANDS[k].start, t: 0 };
+for (const k of ['traffic', 'open']) { const p = prefs.pace?.today?.[k]; learned.today[k] = okNum(p) ? p : { v: 0, t: 0, at: 0 }; }
+if (prefs.pace?.slow) { // saved by an older version that had one number for all traffic: start from there
+  const o = prefs.pace;
+  for (const [k, p] of [['crawl', o.slow], ['slow', o.slow], ['mid', o.slow], ['fast', o.open], ['top', o.open], ['street', o.street]]) if (okNum(p)) learned.bands[k] = { v: p.v, t: 0 };
+}
+const todayFor = band => band === 'street' ? null : learned.today[OWN[band] ? 'open' : 'traffic'];
+const usual = band => learned.bands[band].v;
+const pace = band => {
+  const b = BANDS[band], d = todayFor(band), extra = d && Date.now() - d.at < 180 * MIN ? d.v : 0;
+  return Math.round(Math.max(b.min, Math.min(b.max, usual(band) + extra)));
 };
 const savePace = () => { prefs.pace = learned; save('moto-eta', prefs); };
 // Compares each stretch just ridden with the traffic Google reported there.
@@ -145,20 +167,27 @@ function learn() {
   if (!was || was.trip !== trip || s > 20) return;
   const mph = (now.pos - was.pos) / s * 3600 / MILE, seg = estOf(trip).segs.find(x => x.b > (now.pos + was.pos) / 2);
   nav.still = mph < 2 ? (nav.still || 0) + s : 0;
-  if (!seg?.type || mph < 0 || mph > 130 || nav.still > 90) return; // bad GPS, or parked
-  if (seg.type === 'open' && mph < 40) return; // a jam Google missed says nothing about open road pace
-  const p = learned[seg.type], x = seg.type === 'open' ? mph : seg.type === 'street' ? (mph / seg.normal - 1) * 100 : mph - seg.traffic;
-  p.v += (x - p.v) * s / (300 + p.t + s); // the starting guess counts as 5 minutes of riding
-  p.t = Math.min(3600, p.t + s); // about the last hour counts most, so it keeps up with changes
+  if (!seg?.band || mph < 0 || mph > 130 || nav.still > 90) return; // bad GPS, or parked
+  if (OWN[seg.band] && mph < 40) return; // a jam Google missed says nothing about open road pace
+  const x = seg.band === 'street' ? (mph / seg.normal - 1) * 100 : OWN[seg.band] ? mph : mph - seg.traffic;
+  const p = learned.bands[seg.band], d = todayFor(seg.band);
+  if (d) {
+    if (now.t - d.at > 180 * MIN) { d.v = 0; d.t = 0; }
+    d.v += (x - p.v - d.v) * s / (240 + d.t + s); // about 4 minutes of riding gets halfway to today's pace
+    d.v = Math.max(-15, Math.min(15, d.v));
+    d.t = Math.min(600, d.t + s); d.at = now.t;
+  }
+  p.v += (x - p.v) * s / (900 + p.t + s); // the starting guess counts as 15 minutes of riding
+  p.t = Math.min(4 * 3600, p.t + s); // the last few hours in each kind of traffic count most
 }
-const estOf = t => { const p = pace(), key = `${p.slow},${p.street},${p.open}`; if (t.estKey !== key) { t.estKey = key; t.est = estimate(t, p); } return t.est; };
+const estOf = t => { const key = Object.keys(BANDS).map(k => pace(k)).join(); if (t.estKey !== key) { t.estKey = key; t.est = estimate(t, pace); } return t.est; };
 function setView(v) {
   morph(() => { view = v; document.body.dataset.view = v; $('card').classList.remove('small'); });
   measure(); label();
 }
 // Runs a change that makes the card taller or shorter, and slides it to the new size.
 const EASE = 'cubic-bezier(.32,.72,0,1)', calm = matchMedia('(prefers-reduced-motion:reduce)');
-let slide = null, cardH = 0, inside = false;
+let slide = null, cardH = 0, inside = false, still = false;
 function morph(change, from) {
   if (inside) return change();
   const card = $('card'), h = from ?? card.offsetHeight;
@@ -167,7 +196,7 @@ function morph(change, from) {
   inside = true;
   try { change(); } finally { inside = false; }
   cardH = card.offsetHeight;
-  if (calm.matches || Math.abs(cardH - h) < 2) return;
+  if (still || calm.matches || Math.abs(cardH - h) < 2) return;
   const run = slide = card.animate([{ height: `${h}px` }, { height: `${cardH}px` }], { duration: 380, easing: EASE });
   run.onfinish = () => { if (slide === run) slide = null; if (nav && gps && follow) tick(); }; // keep the arrow above the card
 }
@@ -450,7 +479,29 @@ async function suggest(text, pickFirst) {
     if (n === asked) show([], 'pin', 'Search is not answering. Try again.');
   }
 }
-$('q').addEventListener('focus', () => { if (view === 'home') openSearch('dest'); });
+// iPhones slide the whole page up to show a text box that's low on the screen, which pushed the search bar out of view.
+// So the bar moves to the top first, with no animation, and only then gets the keyboard.
+function startSearch(what) {
+  const was = still; still = true;
+  openSearch(what);
+  still = was;
+  keyboard();
+  $('q').focus({ preventScroll: true });
+}
+function keyboard() {
+  const v = window.visualViewport;
+  if (!v || v.scale > 1.01) return;
+  if (view === 'search' && (scrollY || document.body.scrollTop)) { scrollTo(0, 0); document.body.scrollTop = 0; }
+  const root = document.documentElement.style;
+  root.setProperty('--vh', `${v.height}px`);
+  root.setProperty('--kb', `${Math.max(0, document.body.clientHeight - v.offsetTop - v.height)}px`);
+}
+window.visualViewport?.addEventListener('resize', keyboard);
+window.visualViewport?.addEventListener('scroll', keyboard);
+addEventListener('scroll', keyboard);
+$('q').addEventListener('blur', () => setTimeout(() => { scrollTo(0, 0); keyboard(); }, 50));
+$('bar').addEventListener('click', () => { if (view === 'home') startSearch('dest'); });
+$('q').addEventListener('focus', () => { if (view === 'home') startSearch('dest'); });
 $('q').addEventListener('input', () => {
   const text = $('q').value.trim();
   clearTimeout(timer);
@@ -495,11 +546,11 @@ function paintSpots() {
   }
 }
 for (const k in LABEL) $(k).onclick = () => {
-  if (!spots[k]) { openSearch(k); return $('q').focus(); }
+  if (!spots[k]) return startSearch(k);
   picking = 'dest'; back = 'home';
   choose(spots[k]);
 };
-for (const b of document.querySelectorAll('[data-set]')) b.onclick = () => { $('settings').close(); openSearch(b.dataset.set); $('q').focus(); };
+for (const b of document.querySelectorAll('[data-set]')) b.onclick = () => { $('settings').close(); startSearch(b.dataset.set); };
 
 /* Swipe the card up or down. Each view has an open and a closed size. */
 const isOpen = () => view === 'search' || (view === 'plan' ? !$('card').classList.contains('small') : view === 'nav' && !$('more').hidden);
@@ -563,8 +614,9 @@ function used(add = 0) {
   return u.n;
 }
 function paintQuota() {
-  const p = pace();
-  $('pace').textContent = `+${p.slow} mph in traffic, ${p.street}% over normal on regular roads, ${p.open} mph on open freeway. ${learned.slow.t + learned.street.t + learned.open.t ? 'Learned from your rides.' : 'This is a starting guess.'} It adjusts by itself during live directions.`;
+  const known = Object.values(learned.bands).some(p => p.t);
+  $('pace').innerHTML = Object.keys(BANDS).filter(k => BANDS[k].name).map(k => `<li><span>${BANDS[k].name}</span><b>${OWN[k] ? `${pace(k)} mph` : `+${pace(k)} mph`}</b></li>`).join('') + `<li><span>Regular roads</span><b>+${pace('street')}%</b></li>`;
+  $('pacenote').textContent = `${known ? 'Learned from your rides.' : 'Starting guesses.'} It keeps adjusting during live directions, to your usual style and to how you ride that day.`;
   const n = used();
   $('tripsleft').textContent = Math.max(0, FREE - n).toLocaleString();
   $('tripsbar').value = Math.max(0, FREE - n);
@@ -579,7 +631,7 @@ async function ask(origin, depart) {
     headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': window.MOTO_KEY, 'X-Goog-FieldMask': MASK },
     body: JSON.stringify({
       origin: { location }, destination: { placeId: dest.id }, intermediates: stops.map(s => ({ placeId: s.id })),
-      travelMode: 'DRIVE', routingPreference: 'TRAFFIC_AWARE', computeAlternativeRoutes: true, units: 'IMPERIAL',
+      travelMode: 'DRIVE', routingPreference: 'TRAFFIC_AWARE_OPTIMAL', computeAlternativeRoutes: true, units: 'IMPERIAL',
       polylineQuality: 'HIGH_QUALITY', extraComputations: ['TRAFFIC_ON_POLYLINE'], ...(depart && { departureTime: depart.toISOString() }),
     }),
   });
@@ -636,7 +688,7 @@ $('shut').onclick = $('end').onclick = endTrip;
 $('retry').onclick = getRoute;
 $('add').onclick = $('ridestop').onclick = () => {
   if (stops.length >= 3) return toast('You can add up to 3 stops.');
-  openSearch('stop'); $('q').focus();
+  startSearch('stop');
 };
 $('stops').addEventListener('click', e => { const b = e.target.closest('button'); if (b) { stops.splice(b.dataset.i, 1); getRoute(); } });
 

@@ -1,5 +1,5 @@
 :root{color-scheme:dark;--ground:#2a2b2e;--glass:#1f2022d9;--solid:#1f2022;--fill:#78788047;--rule:#ffffff26;--ink:#fff;--soft:#b4b4ba;--blue:#6cb1ff;--card:0px;--top:0px;
---t:env(safe-area-inset-top,0px);--b:env(safe-area-inset-bottom,0px);--l:env(safe-area-inset-left,0px);--r:env(safe-area-inset-right,0px)}
+--t:env(safe-area-inset-top,0px);--b:env(safe-area-inset-bottom,0px);--l:env(safe-area-inset-left,0px);--r:env(safe-area-inset-right,0px);--gap:max(8px,calc(var(--b) - 14px))} /* --gap: space under the card */
 *{box-sizing:border-box;min-width:0;-webkit-tap-highlight-color:transparent}
 [hidden]{display:none!important}
 html,body{margin:0;width:100%;height:100vh;height:100dvh;overflow:hidden;overscroll-behavior:none;background:var(--ground)}
@@ -13,7 +13,7 @@ svg.i{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:2.2;stro
 .gmap{position:absolute!important;inset:0;background:var(--ground)!important;touch-action:none;z-index:0;transition:opacity .3s}
 .away{visibility:hidden;opacity:0}
 /* Google's logo and terms must stay visible, so lift them above the card. */
-.gmap .gm-style-cc,.gmap .gm-style a[href*="maps.google.com/maps"]{display:inline-block!important;transform:translateY(calc(-1*var(--card) - 12px))}
+.gmap .gm-style-cc,.gmap .gm-style a[href*="maps.google.com/maps"]{display:inline-block!important;transform:translateY(calc(-1*var(--card) - var(--gap) - 4px))}
 
 #card,#banner,.round,dialog{-webkit-backdrop-filter:blur(24px) saturate(1.8);backdrop-filter:blur(24px) saturate(1.8)}
 #card{position:absolute;z-index:4;left:calc(var(--l) + 8px);right:calc(var(--r) + 8px);bottom:max(8px,calc(var(--b) - 14px));background:var(--glass);border-radius:36px;box-shadow:0 4px 24px #0004;padding:0 12px 12px;display:flex;flex-direction:column;overflow:hidden;touch-action:none;max-height:calc(100dvh - var(--t) - 70px)}
@@ -98,14 +98,16 @@ h1,h2{margin:0;font-size:24px;line-height:1.2;font-weight:700;overflow:hidden;te
 #steps li{display:flex;gap:16px;align-items:center;min-height:60px;padding:10px 20px;border-top:1px solid #ffffff2b}
 #steps span{flex:1}#steps small{display:block;color:#cfd1cb;font-size:15px}
 
-#side{position:absolute;z-index:2;right:calc(var(--r) + 12px);bottom:calc(var(--card) + 44px);display:grid;gap:10px}
+#side{position:absolute;z-index:2;right:calc(var(--r) + 12px);bottom:calc(var(--card) + var(--gap) + 34px);display:grid;gap:10px}
 #locate.on{color:var(--blue)}
-#toast{position:absolute;z-index:2;left:calc(var(--l) + 12px);right:calc(var(--r) + 76px);bottom:calc(var(--card) + 34px);max-width:380px;padding:13px 18px;border-radius:22px;background:#2b2f27f2;color:#fff;font-size:16px;box-shadow:0 2px 12px #0004}
+#toast{position:absolute;z-index:2;left:calc(var(--l) + 12px);right:calc(var(--r) + 76px);bottom:calc(var(--card) + var(--gap) + 34px);max-width:380px;padding:13px 18px;border-radius:22px;background:#2b2f27f2;color:#fff;font-size:16px;box-shadow:0 2px 12px #0004}
 
 /* What each view shows */
 body:not([data-view=nav]) :is(#banner,.nav-only),body:not([data-view=home],[data-view=search]) #find,body:not([data-view=home]) #saved,body:not([data-view=search]) :is(#list,#cancel),
 body[data-view=search] :is(#gear,#side),body:not([data-view=plan]) #plan,body:not([data-view=nav]) #ride{display:none}
-body[data-view=search] #card{height:calc(100dvh - var(--t) - 70px)}
+/* Search fills the space above the keyboard. app.js sets --vh and --kb as the keyboard moves. */
+body[data-view=search] #card{height:calc(var(--vh,100dvh) - var(--t) - 20px);max-height:none;bottom:max(8px,calc(var(--kb,0px) + 8px))}
+body[data-view=home] #q{pointer-events:none} /* the tap goes to the bar, which moves up before the keyboard opens */
 
 dialog{position:fixed;inset:auto 0 0;width:calc(100% - 16px);max-width:480px;max-height:88dvh;margin:0 auto max(8px,calc(var(--b) - 14px));border:0;border-radius:36px;background:var(--solid);color:var(--ink);padding:22px 20px 16px;overflow-y:auto;overscroll-behavior:contain}
 dialog::backdrop{background:#0006}
@@ -134,6 +136,7 @@ progress{display:block;width:100%;height:8px;margin-top:10px;appearance:none;-we
 progress::-webkit-progress-bar{background:var(--fill)}
 progress::-webkit-progress-value{background:#3478f6}
 progress::-moz-progress-bar{background:#3478f6}
+#pace li{display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid var(--rule);font-size:16px}
 .place{display:flex;align-items:center;gap:12px;min-height:54px;border-bottom:1px solid var(--rule)}
 .place span{flex:1}.place b,.place small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .place b{font-weight:600;font-size:16px}.place small{color:var(--soft)}

@@ -13,7 +13,7 @@
 <link rel="icon" href="icon-180.png">
 <link rel="manifest" href="manifest.json">
 <meta name="theme-color" content="#2a2b2e">
-<link rel="stylesheet" href="style.css?v=9">
+<link rel="stylesheet" href="style.css?v=13">
 </head>
 <body data-view="home">
 <div id="map" class="gmap" aria-label="Map"></div>
@@ -93,7 +93,9 @@
     <a href="https://console.cloud.google.com/google/maps-apis/metrics" target="_blank" rel="noopener">See the exact total on Google</a>
   </div>
   <p class="lab">Your pace</p>
-  <p class="note" id="pace"></p>
+  <div class="line note"><span>Traffic speed</span><span>You</span></div>
+  <ul id="pace"></ul>
+  <p class="note" id="pacenote"></p>
   <p class="lab">Saved places</p>
   <div class="place"><span><b>Home</b><small id="homeat"></small></span><button data-set="home" aria-label="Change Home">Change</button></div>
   <div class="place"><span><b>Work</b><small id="workat"></small></span><button data-set="work" aria-label="Change Work">Change</button></div>
@@ -102,7 +104,7 @@
 </dialog>
 
 <!-- Change v= after editing a file, so phones load the new copy. -->
-<script src="config.js?v=9"></script>
-<script src="app.js?v=9"></script>
+<script src="config.js?v=13"></script>
+<script src="app.js?v=13"></script>
 </body>
 </html>
