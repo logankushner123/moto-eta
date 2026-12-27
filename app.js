@@ -1,86 +1,134 @@
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt()};`);
-const MILE = 1609.344;
+const MILE = 1609.344, MIN = 6e4;
 
 /* ---------- ETA math (speeds in mph) ---------- */
 const MAX_IN_TRAFFIC = 85, OPEN_BIKE = 90;
 const HIGHWAY = 55; // a clear stretch counts as open road when cars normally do this or more
-
+const WEIGHT = { SLOW: 1, TRAFFIC_JAM: 3 };
 const splitSpeed = (traffic, delta) => Math.max(traffic, Math.min(traffic + delta, MAX_IN_TRAFFIC));
 
-// Uses the slow stretches Google reports on this route.
-// Google says where it is slow, but not the speed there. So the trip's total delay is spread over
-// the slow stretches (jams get 3 times the weight), which gives a traffic speed for each one.
-// On clear slower roads the bike keeps the car's pace, since 90 only makes sense on a freeway.
-const WEIGHT = { SLOW: 1, TRAFFIC_JAM: 3 };
+// Times each part of the route by car and by motorcycle.
+// Google says where it is slow, but not the speed there. So the trip's delay is spread over the
+// slow stretches (jams get 3 times the weight), which gives a traffic speed for each one.
+// For future times Google gives only the total delay. Then traffic is assumed to run at half the
+// normal speed, on as much of the road as it takes to add up to that delay.
 function estimate(trip, delta) {
-  const slow = trip.parts.filter(p => WEIGHT[p.kind]);
-  const total = slow.reduce((t, p) => t + p.hours * WEIGHT[p.kind], 0);
-  const k = total ? Math.max(0, trip.car - trip.free) / 60 / total : 0;
-  let saved = 0, slowMiles = 0, openMiles = 0;
+  const free = trip.parts.reduce((t, p) => t + p.hours, 0), delay = trip.car / 60 - free;
+  const total = trip.parts.reduce((t, p) => t + p.hours * (WEIGHT[p.kind] || 0), 0);
+  const k = total ? Math.max(0, delay) / total : 0;
+  const guess = trip.future && !total && delay > 0 ? Math.min(.9, delay / free) : 0;
   const speeds = [];
-  for (const p of trip.parts) {
-    const normal = p.miles / p.hours;
-    if (WEIGHT[p.kind]) {
-      const hours = p.hours * (1 + k * WEIGHT[p.kind]);
-      const traffic = p.miles / hours;
-      saved += hours - p.miles / splitSpeed(traffic, delta);
-      slowMiles += p.miles;
-      speeds.push(traffic);
-    } else if (normal >= HIGHWAY) {
-      openMiles += p.miles;
-      saved += Math.max(0, p.hours - p.miles / OPEN_BIKE);
-    }
-  }
-  return { moto: trip.car - saved * 60, slowMiles, openMiles, low: Math.min(...speeds), high: Math.max(...speeds) };
+  let slowMiles = 0, openMiles = 0;
+  const split = (miles, hours, times) => { // a slow stretch
+    const traffic = miles / (hours * times);
+    speeds.push(traffic); slowMiles += miles;
+    return { car: hours * times, moto: miles / splitSpeed(traffic, delta) };
+  };
+  const clear = (miles, hours) => {
+    if (miles / hours < HIGHWAY) return { car: hours, moto: hours };
+    openMiles += miles;
+    return { car: hours, moto: Math.min(hours, miles / OPEN_BIKE) };
+  };
+  const segs = trip.parts.map(p => {
+    let t;
+    if (WEIGHT[p.kind]) t = split(p.miles, p.hours, 1 + k * WEIGHT[p.kind]);
+    else if (guess) {
+      const s = split(p.miles * guess, p.hours * guess, 1 + delay / (free * guess)), c = clear(p.miles * (1 - guess), p.hours * (1 - guess));
+      t = { car: s.car + c.car, moto: s.moto + c.moto };
+    } else t = clear(p.miles, p.hours);
+    return { a: p.a, b: p.b, ...t };
+  });
+  // Any delay with no slow stretch to blame is stops, and the bike waits too.
+  const rest = trip.car / 60 - segs.reduce((t, s) => t + s.car, 0);
+  segs.forEach((s, i) => { const x = rest * trip.parts[i].hours / free; s.car += x; s.moto += x; });
+  return { segs, moto: 60 * segs.reduce((t, s) => t + s.moto, 0), car: trip.car, slowMiles, openMiles, low: Math.min(...speeds), high: Math.max(...speeds) };
+}
+// Minutes left from a point on the route, in meters from its start.
+function timeLeft(est, pos) {
+  let car = 0, moto = 0;
+  for (const s of est.segs) if (s.b > pos) { const f = Math.min(1, (s.b - pos) / (s.b - s.a)); car += s.car * f; moto += s.moto * f; }
+  return { car: car * 60, moto: moto * 60 };
 }
 
-/* ---------- Google route -> trip ---------- */
-const secs = s => parseFloat(s) || 0;
+/* ---------- Geometry ---------- */
+const RAD = Math.PI / 180;
+const gap = (a, b) => Math.hypot((b.lng - a.lng) * RAD * Math.cos((a.lat + b.lat) / 2 * RAD), (b.lat - a.lat) * RAD) * 6371008;
+const bearing = (a, b) => (Math.atan2((b.lng - a.lng) * Math.cos(a.lat * RAD), b.lat - a.lat) / RAD + 360) % 360;
+const ahead = (p, deg, m) => ({ lat: p.lat + m * Math.cos(deg * RAD) / 111195, lng: p.lng + m * Math.sin(deg * RAD) / (111195 * Math.cos(p.lat * RAD)) });
+const turnBy = (from, to) => ((to - from + 540) % 360) - 180;
 function decode(str) {
   const pts = []; let i = 0, lat = 0, lng = 0;
   const next = () => { let b, n = 0, r = 0; do { b = str.charCodeAt(i++) - 63; r |= (b & 31) << n; n += 5; } while (b >= 32); return r & 1 ? ~(r >> 1) : r >> 1; };
   while (i < str.length) { lat += next(); lng += next(); pts.push({ lat: lat / 1e5, lng: lng / 1e5 }); }
   return pts;
 }
-const gap = (a, b) => { const r = Math.PI / 180, x = (b.lng - a.lng) * r * Math.cos((a.lat + b.lat) / 2 * r), y = (b.lat - a.lat) * r; return Math.hypot(x, y) * 6371008; };
+// Nearest point on the route between two distances along it.
+function snap(trip, p, lo = 0, hi = Infinity) {
+  const kx = Math.cos(p.lat * RAD), { pts, at } = trip;
+  let best = { d: Infinity };
+  for (let i = 1; i < pts.length; i++) {
+    if (at[i] < lo) continue;
+    if (at[i - 1] > hi) break;
+    const a = pts[i - 1], b = pts[i], x = (b.lng - a.lng) * kx, y = b.lat - a.lat, n = x * x + y * y;
+    const f = n ? Math.max(0, Math.min(1, ((p.lng - a.lng) * kx * x + (p.lat - a.lat) * y) / n)) : 0;
+    const q = { lat: a.lat + y * f, lng: a.lng + (b.lng - a.lng) * f }, d = gap(p, q);
+    if (d < best.d) best = { ...q, d, i, pos: at[i - 1] + (at[i] - at[i - 1]) * f, bearing: n ? bearing(a, b) : best.bearing || 0 };
+  }
+  return best;
+}
 
-// Cuts the route wherever a step or a traffic reading changes, so each part has
-// one normal speed (from its step) and one traffic kind.
-function readRoute(r) {
+/* ---------- Google route -> trip ---------- */
+const secs = s => parseFloat(s) || 0;
+// Cuts the route wherever a step or a traffic reading changes, so each part has one normal speed and one traffic kind.
+function readRoute(r, names, future) {
   const pts = decode(r.polyline.encodedPolyline), at = [0];
   for (let i = 1; i < pts.length; i++) at.push(at[i - 1] + gap(pts[i - 1], pts[i]));
   const scale = r.distanceMeters / (at.at(-1) || 1);
-  const reads = (r.travelAdvisory?.speedReadingIntervals || []).map(x => {
+  at.forEach((m, i) => { at[i] = m * scale; });
+  const reads = (r.travelAdvisory?.speedReadingIntervals || []).filter(x => WEIGHT[x.speed]).map(x => {
     const a = x.startPolylinePointIndex || 0, b = x.endPolylinePointIndex ?? pts.length - 1;
-    return { kind: x.speed, a: at[a] * scale, b: at[b] * scale, pts: pts.slice(a, b + 1) };
+    return { kind: x.speed, a: at[a], b: at[b], pts: pts.slice(a, b + 1) };
   });
-  const steps = r.legs.flatMap(l => l.steps), parts = [];
+  const parts = [], steps = [], legEnds = [];
   let pos = 0;
-  for (const s of steps) {
-    const len = s.distanceMeters || 0, hours = secs(s.staticDuration) / 3600, end = pos + len;
-    if (len && hours) {
-      let slow = 0;
-      for (const x of reads) {
-        const m = Math.min(end, x.b) - Math.max(pos, x.a);
-        if (m > 0 && WEIGHT[x.kind]) { parts.push({ kind: x.kind, miles: m / MILE, hours: hours * m / len }); slow += m; }
+  r.legs.forEach((leg, n) => {
+    for (const s of leg.steps) {
+      const len = s.distanceMeters || 0, hours = secs(s.staticDuration) / 3600, end = pos + len;
+      const [text, ...more] = (s.navigationInstruction?.instructions || 'Continue').split('\n');
+      steps.push({ a: pos, b: end, text, more, kind: s.navigationInstruction?.maneuver || '' });
+      if (len && hours) {
+        const cuts = [...new Set([pos, end, ...reads.flatMap(x => [x.a, x.b]).filter(m => m > pos && m < end)])].sort((a, b) => a - b);
+        for (let i = 1; i < cuts.length; i++) {
+          const a = cuts[i - 1], b = cuts[i], mid = (a + b) / 2;
+          parts.push({ a, b, kind: reads.find(x => x.a <= mid && x.b >= mid)?.kind || 'NORMAL', miles: (b - a) / MILE, hours: hours * (b - a) / len });
+        }
       }
-      if (len - slow > 1) parts.push({ kind: 'NORMAL', miles: (len - slow) / MILE, hours: hours * (len - slow) / len });
+      pos = end;
     }
-    pos = end;
-  }
-  return { name: r.description || '', pts, parts, steps, slow: reads.filter(x => WEIGHT[x.kind]), miles: r.distanceMeters / MILE, car: secs(r.duration) / 60, free: secs(r.staticDuration) / 60 };
+    legEnds.push(pos);
+    steps.push({ a: pos, b: pos, text: `Arrive at ${names[n]}`, more: [], kind: 'ARRIVE' });
+  });
+  return { name: r.description || '', pts, at, parts, steps, legEnds, future, slow: reads, meters: r.distanceMeters, car: secs(r.duration) / 60 };
 }
 
 /* ---------- State ---------- */
 const HOME = { lat: 37.3349, lng: -121.8881, kind: 'default' }; // downtown San Jose
-let start = HOME, gps = null, gpsOff = false, dest = null, trips = [], trip = null, follow = true, job = 0;
+let view = 'home', gps = null, gpsOff = false, start = HOME, dest = null, stops = [], trips = [], trip = null;
+let when = { mode: 'now' }, follow = true, job = 0, nav = null, picking = 'dest', back = 'home';
 const load = k => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
 const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
-const old = load('moto-eta') || {};
-if (typeof old.delta === 'string') $('delta').value = old.delta;
+const prefs = { ...load('moto-eta') };
+if (typeof prefs.delta === 'string') $('delta').value = prefs.delta;
+if (['auto', 'light', 'dark'].includes(prefs.look)) $(`l-${prefs.look}`).checked = true;
 let recent = load('moto-eta-places');
 recent = Array.isArray(recent) ? recent.filter(p => p?.id && p.name) : [];
+const dark = document.documentElement.dataset.theme === 'dark';
+
+const estOf = t => { const d = +$('delta').value; if (t.estDelta !== d) { t.estDelta = d; t.est = estimate(t, d); } return t.est; };
+function setView(v) { view = v; document.body.dataset.view = v; measure(); }
+function measure() { document.documentElement.style.setProperty('--card', `${view === 'search' ? 0 : $('card').offsetHeight}px`); }
+new ResizeObserver(measure).observe($('card'));
 
 let toastTimer;
 function toast(text, stay) {
@@ -91,10 +139,19 @@ function toast(text, stay) {
 }
 
 /* ---------- Map ---------- */
-let map, traffic, me, from, pin, lines = [], places;
-window.gm_authFailure = () => toast('Google refused the map key. Check its restrictions in Google Cloud.', true);
+let map, traffic, me, from, pin, stopPins = [], lines = [], doneLine, places, Spot;
+// Google only names the reason in the console, so catch it there and show it on screen.
+let mapError = '';
+const logError = console.error;
+console.error = (...a) => {
+  mapError = /Google Maps JavaScript API error: (\w+)/.exec(a.join(' '))?.[1] || mapError;
+  logError.apply(console, a);
+};
+window.gm_authFailure = () => setTimeout(() => toast(`Google refused the map key ending in ${window.MOTO_KEY.slice(-4)}. Reason: ${mapError || 'not given'}.`, true), 300);
 
+const pinSVG = c => `<svg class="pin" width="36" height="46" viewBox="0 0 36 46"><path d="M18 44C18 34 4 29 4 17a14 14 0 0 1 28 0c0 12-14 17-14 27Z" fill="${c}" stroke="#fff" stroke-width="2"/><circle cx="18" cy="17" r="5.5" fill="#fff"/></svg>`;
 async function startMap() {
+  if (!window.MOTO_KEY) return toast('The key in config.js did not load. Check that line for a missing quote.', true);
   await new Promise((ok, no) => {
     window.mapReady = ok;
     const s = document.createElement('script');
@@ -106,132 +163,153 @@ async function startMap() {
   const [{ Map, TrafficLayer, OverlayView }, lib] = await Promise.all([G.importLibrary('maps'), G.importLibrary('places')]);
   places = lib;
   map = new Map($('map'), {
-    center: HOME, zoom: 12, colorScheme: 'DARK', backgroundColor: '#17191d',
+    center: HOME, zoom: 12, colorScheme: dark ? 'DARK' : 'LIGHT', backgroundColor: dark ? '#17191d' : '#eef0e6',
+    renderingType: 'VECTOR', // lets the map turn with the rider; phones without it stay north-up
     disableDefaultUI: true, gestureHandling: 'greedy', clickableIcons: false, keyboardShortcuts: false,
   });
   traffic = new TrafficLayer({ map });
 
-  // A plain HTML marker, so the blue dot can pulse with CSS.
-  class Spot extends OverlayView {
+  // A plain HTML marker, so it can be styled and turned with CSS.
+  Spot = class extends OverlayView {
     constructor(html) { super(); this.el = document.createElement('div'); this.el.className = 'spot'; this.el.innerHTML = html; }
     onAdd() { this.getPanes().floatPane.append(this.el); }
     onRemove() { this.el.remove(); }
     draw() { const p = this.at && this.getProjection()?.fromLatLngToDivPixel(new G.LatLng(this.at)); if (p) this.el.style.transform = `translate(${p.x}px,${p.y}px)`; }
     put(at) { this.at = { lat: at.lat, lng: at.lng }; if (this.getMap()) this.draw(); else this.setMap(map); }
     hide() { this.setMap(null); }
-  }
+  };
   from = new Spot('<div class="from"></div>');
-  pin = new Spot('<svg class="pin" width="36" height="46" viewBox="0 0 36 46"><path d="M18 44C18 34 4 29 4 17a14 14 0 0 1 28 0c0 12-14 17-14 27Z" fill="#ea4335" stroke="#8c1d13" stroke-width="1.5"/><circle cx="18" cy="17" r="5.5" fill="#fff"/></svg>');
-  me = new Spot('<div class="me"></div>');
-
+  pin = new Spot(pinSVG('#e0342b'));
+  me = new Spot('<div class="me"><svg viewBox="0 0 46 46"><path d="M19 7 30 30 19 25 8 30Z" fill="#fff" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg></div>');
+  map.addListener('heading_changed', () => { for (const s of [me, from, pin, ...stopPins]) if (s.getMap()) s.draw(); });
   map.addListener('dragstart', () => setFollow(false));
   map.addListener('click', e => {
-    if (!$('list').hidden) return closeList();
-    if (gps) return;
+    if (view === 'search') return closeSearch();
+    if (gps || view === 'nav') return;
     start = { ...e.latLng.toJSON(), kind: 'pin' };
     drawStart();
     if (dest) getRoute(); else toast('Start point moved here.');
   });
   locate();
 }
-function drawStart() { if (start.kind === 'gps') from.hide(); else from.put(start); }
+function drawStart() { if (start.kind === 'gps' || view === 'nav') from.hide(); else from.put(start); }
 function setFollow(on) { follow = on; $('locate').classList.toggle('on', on && !!gps); }
 function clearRoute() {
   pin?.hide();
+  for (const x of stopPins) x.hide();
   for (const l of lines) l.setMap(null);
-  lines = [];
+  stopPins = []; lines = []; doneLine = null;
 }
-// The picked route is blue with its slow parts marked. The others are gray, and a tap picks them.
+// The picked route is blue with its slow parts marked. The others are pale, and a tap picks them.
 function drawRoutes() {
   clearRoute();
+  if (!trip) return;
   const add = (path, strokeColor, strokeWeight, zIndex, pick) => {
     const l = new google.maps.Polyline({ map, path, strokeColor, strokeWeight, zIndex, clickable: !!pick });
     if (pick) l.addListener('click', () => choosing(pick));
     lines.push(l);
+    return l;
   };
-  for (const t of trips) if (t !== trip && !open) { add(t.pts, '#20252c', 11, 1, t); add(t.pts, '#8d99a8', 6, 2, t); }
-  add(trip.pts, '#174ea6', 10, 3);
-  add(trip.pts, '#4285f4', 6, 4);
-  for (const s of trip.slow) add(s.pts, s.kind === 'SLOW' ? '#f9ab00' : '#ea4335', 6, 5);
+  const w = nav ? 10 : 7;
+  if (!nav) for (const t of trips) if (t !== trip) { add(t.pts, dark ? '#20252c' : '#5d83b8', w + 4, 1, t); add(t.pts, dark ? '#7f93ad' : '#a9c8f2', w, 2, t); }
+  add(trip.pts, '#1d4fd8', w + 4, 3);
+  add(trip.pts, '#3f93f7', w, 4);
+  for (const s of trip.slow) add(s.pts, s.kind === 'SLOW' ? '#f59300' : '#d92d20', w, 5);
+  if (nav) doneLine = add([], '#8e949c', w + 4, 6);
   pin.put(trip.pts.at(-1));
+  stopPins = trip.legEnds.slice(0, -1).map(m => { const s = new Spot(pinSVG('#e07b00')); s.put(trip.pts[trip.at.findIndex(x => x >= m - 1)] || trip.pts.at(-1)); return s; });
+}
+function fit(list, fromIndex = 0) {
+  if (!map) return;
+  const box = new google.maps.LatLngBounds(), wide = innerWidth >= 720;
+  for (const t of list) t.pts.slice(fromIndex).forEach(p => box.extend(p));
+  map.moveCamera({ heading: 0, tilt: 0 });
+  const top = nav ? $('banner').getBoundingClientRect().bottom : 30;
+  map.fitBounds(box, { top: top + 40, left: wide ? 470 : 34, right: nav ? 84 : 34, bottom: wide ? 60 : $('card').offsetHeight + 46 });
 }
 
 /* ---------- Location ---------- */
+let lastFix = null;
 function onFix(p) {
-  gps = { lat: p.coords.latitude, lng: p.coords.longitude, kind: 'gps' };
+  const c = p.coords, now = { lat: c.latitude, lng: c.longitude, acc: c.accuracy || 0, kind: 'gps', t: Date.now(), speed: c.speed, heading: c.heading };
+  // Phones leave out speed and direction at times, so work them out from the last spot.
+  if (lastFix) {
+    const d = gap(lastFix, now), s = (now.t - lastFix.t) / 1000;
+    if (now.speed == null || now.speed < 0) now.speed = s > 0 ? d / s : 0;
+    if (now.heading == null || !(now.heading >= 0) || now.speed < 1) now.heading = d > 4 ? bearing(lastFix, now) : lastFix.heading;
+    if (d > 4 || s > 5) lastFix = now;
+  } else lastFix = now;
+  const first = !gps;
+  gps = now;
+  if (nav) return tick();
   me.put(gps);
   if (start.kind === 'default') {
-    start = gps;
-    drawStart();
+    start = gps; drawStart();
     if (dest) return getRoute();
     map.setCenter(gps); map.setZoom(15);
   } else {
     if (start.kind === 'gps' && !dest) start = gps;
-    if (follow) map.panTo(gps);
+    if (follow && view === 'home') map.panTo(gps);
   }
-  setFollow(follow);
+  if (first) setFollow(follow);
 }
-function onNoFix() {
-  if (gps || gpsOff) return;
+let watch = null, precise = true;
+function onNoFix(e) {
+  if (gps) return;
+  // A slow or missing GPS signal gets one more try with the quicker, rougher method.
+  if (e && e.code !== 1 && precise) return locate(false);
+  if (gpsOff) return;
   gpsOff = true;
   drawStart();
-  toast(start.kind === 'default' ? 'Location is off. Starting in San Jose. Tap the map to move your start.' : 'Location is off. Turn it on in your browser settings.');
+  const why = !e ? 'This browser has no location.' : e.code === 1 ? 'Location is blocked for this site.' : 'Your phone could not find its location.';
+  toast(nav ? `${why} Turn it on for live directions.` : `${why} ${start.kind === 'default' ? 'Starting in San Jose. ' : ''}Tap the map to move your start.`);
 }
-let watch = null;
-function locate() {
+function locate(exact = true) {
+  precise = exact;
   if (!navigator.geolocation) return onNoFix();
   if (watch !== null) navigator.geolocation.clearWatch(watch);
-  watch = navigator.geolocation.watchPosition(onFix, onNoFix, { enableHighAccuracy: true, timeout: 12000, maximumAge: 5000 });
+  watch = navigator.geolocation.watchPosition(onFix, onNoFix, { enableHighAccuracy: exact, timeout: 12000, maximumAge: exact ? 1000 : 60000 });
 }
 $('locate').onclick = () => {
   if (!map) return;
-  if (gps) {
-    setFollow(true);
-    if (start.kind !== 'gps') { start = gps; drawStart(); if (dest) return getRoute(); }
-    map.panTo(gps); map.setZoom(Math.max(map.getZoom(), 15));
-  } else {
-    gpsOff = false;
-    locate();
-    map.panTo({ lat: start.lat, lng: start.lng });
-  }
+  if (!gps) { gpsOff = false; locate(); if (!nav) map.panTo({ lat: start.lat, lng: start.lng }); return; }
+  setFollow(true);
+  if (nav) return tick();
+  if (start.kind !== 'gps') { start = gps; drawStart(); if (dest) return getRoute(); }
+  map.panTo(gps); map.setZoom(Math.max(map.getZoom(), 15));
 };
 
 /* ---------- Search: Places API (New) ---------- */
+const svg = (d, turn = 0) => `<svg class="i" viewBox="0 0 24 24"${turn ? ` style="transform:rotate(${turn}deg)"` : ''}>${d}</svg>`;
 const ICON = {
-  search: '<svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m16 16 5 5"/></svg>',
-  back: '<svg class="i" viewBox="0 0 24 24"><path d="M20 12H4M11 5l-7 7 7 7"/></svg>',
-  pin: '<svg class="i" viewBox="0 0 24 24"><path d="M12 21c0-5-7-7-7-12a7 7 0 0 1 14 0c0 5-7 7-7 12Z"/><circle cx="12" cy="9" r="2.5"/></svg>',
-  clock: '<svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+  pin: svg('<path d="M12 21c0-5-7-7-7-12a7 7 0 0 1 14 0c0 5-7 7-7 12Z"/><circle cx="12" cy="9" r="2.5"/>'),
+  clock: svg('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>'),
+  join: svg('<path d="M14.5 6.5a7 7 0 1 0 0 11"/><circle cx="9" cy="12" r="2" fill="currentColor"/><path d="M12 12h10M18 8l4 4-4 4"/>'),
 };
 let items = [], asked = 0, timer;
-$('back').innerHTML = ICON.search;
-
 function show(list, icon, note = '') {
   items = list;
-  $('list').innerHTML = list.map((p, i) => `<li><button type="button" data-i="${i}">${ICON[icon]}<span><b>${esc(p.name)}</b><small>${esc(p.sub || '')}</small></span>${p.away ? `<i>${esc(p.away)} mi</i>` : ''}</button></li>`).join('')
-    + (note ? `<li><p>${esc(note)}</p></li>` : '');
-  $('list').hidden = false;
-  $('back').innerHTML = ICON.back;
-  $('back').setAttribute('aria-label', 'Close search');
+  $('list').innerHTML = list.map((p, i) => `<li><button type="button" data-i="${i}">${ICON[icon]}<span><b>${esc(p.name)}</b><small>${esc(p.sub || '')}</small></span>${p.away ? `<i>${esc(p.away)} mi</i>` : ''}</button></li>`).join('') + (note ? `<li><p>${esc(note)}</p></li>` : '');
 }
-function closeList() {
-  clearTimeout(timer); asked++;
-  $('list').hidden = true;
-  $('back').innerHTML = ICON.search;
-  $('back').setAttribute('aria-label', 'Search');
-  $('q').blur();
+const idle = () => show(recent, 'clock', recent.length ? '' : 'Type an address or a place.');
+function openSearch(what) {
+  picking = what;
+  if (view !== 'search') back = view;
+  $('q').value = '';
+  $('q').placeholder = what === 'stop' ? 'Add a stop' : 'Where to?';
+  setView('search'); idle();
 }
+function closeSearch() { clearTimeout(timer); asked++; $('q').value = ''; $('q').blur(); $('q').placeholder = 'Where to?'; setView(back); }
 const round = m => m < 10 ? m.toFixed(1) : Math.round(m).toLocaleString();
 async function suggest(text, pickFirst) {
   const n = ++asked;
   if (!places) return show([], 'pin', 'Google Maps is not ready. Check your connection.');
   try {
-    const origin = { lat: start.lat, lng: start.lng };
+    const o = gps || start, origin = { lat: o.lat, lng: o.lng };
     const { suggestions } = await places.AutocompleteSuggestion.fetchAutocompleteSuggestions({ input: text, origin, locationBias: { center: origin, radius: 50000 } });
     if (n !== asked) return;
     const list = suggestions.map(s => s.placePrediction).filter(Boolean).map(p => ({
-      id: p.placeId, name: p.mainText?.text || p.text.text, sub: p.secondaryText?.text || '',
-      away: p.distanceMeters ? round(p.distanceMeters / MILE) : '',
+      id: p.placeId, name: p.mainText?.text || p.text.text, sub: p.secondaryText?.text || '', away: p.distanceMeters ? round(p.distanceMeters / MILE) : '',
     }));
     if (pickFirst && list.length) return choose(list[0]);
     show(list, 'pin', list.length ? '' : 'No places found.');
@@ -240,218 +318,387 @@ async function suggest(text, pickFirst) {
     if (n === asked) show([], 'pin', 'Search is not answering. Try again.');
   }
 }
-const idle = () => show(recent, 'clock', recent.length ? '' : 'Type an address or a place.');
-$('q').addEventListener('focus', () => { $('q').select(); if (!$('q').value || dest) idle(); else suggest($('q').value.trim()); });
+$('q').addEventListener('focus', () => { if (view === 'home') openSearch('dest'); });
 $('q').addEventListener('input', () => {
   const text = $('q').value.trim();
-  $('clear').hidden = !$('q').value;
   clearTimeout(timer);
   if (text.length < 2) { asked++; return idle(); }
   timer = setTimeout(() => suggest(text), 250);
 });
-$('q').addEventListener('keydown', e => { if (e.key === 'Escape') closeList(); });
+$('q').addEventListener('keydown', e => { if (e.key === 'Escape') closeSearch(); });
 $('bar').addEventListener('submit', e => { e.preventDefault(); clearTimeout(timer); const t = $('q').value.trim(); if (t) suggest(t, true); });
-$('back').onclick = () => $('list').hidden ? $('q').focus() : closeList();
-$('clear').onclick = () => { endTrip(); $('q').focus(); };
+$('cancel').onclick = closeSearch;
 $('list').addEventListener('click', e => { const b = e.target.closest('button'); if (b) choose(items[b.dataset.i]); });
 
 function choose({ id, name, sub }) {
-  dest = { id, name, sub };
-  $('q').value = name;
-  $('clear').hidden = false;
-  recent = [dest, ...recent.filter(r => r.id !== id)].slice(0, 6);
+  const p = { id, name, sub };
+  recent = [p, ...recent.filter(r => r.id !== id)].slice(0, 8);
   save('moto-eta-places', recent);
-  closeList();
+  if (picking === 'stop') stops.push(p); else { dest = p; stops = []; when = { mode: 'now' }; }
+  closeSearch();
+  if (nav) return reroute('stop');
+  setView('plan');
   if (gps && start.kind === 'gps') start = gps;
   getRoute();
 }
 
-/* ---------- Route: Routes API with live traffic ---------- */
+/* ---------- Routes API ---------- */
 const MASK = ['description', 'duration', 'staticDuration', 'distanceMeters', 'polyline.encodedPolyline', 'travelAdvisory.speedReadingIntervals',
-  'legs.steps.distanceMeters', 'legs.steps.staticDuration', 'legs.steps.startLocation', 'legs.steps.navigationInstruction'].map(f => 'routes.' + f).join();
+  'legs.steps.distanceMeters', 'legs.steps.staticDuration', 'legs.steps.navigationInstruction'].map(f => 'routes.' + f).join();
+// Google gives 1,000 free routes a month, shared by everyone on this key, and starts over at midnight Pacific.
+// A web page can't read Google's own count, so this counts what this phone has used.
+const FREE = 1000;
+const month = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Los_Angeles' }).slice(0, 7);
+function used(add = 0) {
+  let u = load('moto-eta-used');
+  if (u?.month !== month() || !(u.n >= 0)) u = { month: month(), n: 0 };
+  if (add) { u.n += add; save('moto-eta-used', u); }
+  return u.n;
+}
+function paintQuota() {
+  const n = used();
+  $('tripsleft').textContent = Math.max(0, FREE - n).toLocaleString();
+  $('tripsbar').value = Math.min(n, FREE);
+  $('tripsnote').textContent = `This phone has used ${n.toLocaleString()}. Friends share the same 1,000, but their trips aren't counted here. Live directions use 1 more about every 10 minutes and each time you go off route.`;
+}
+async function ask(origin, depart) {
+  const location = { latLng: { latitude: origin.lat, longitude: origin.lng } };
+  if (nav && origin.speed > 3 && origin.heading != null) location.heading = Math.round(origin.heading) % 360;
+  const names = [...stops, dest].map(p => p.name);
+  const res = await fetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
+    method: 'POST', signal: AbortSignal.timeout(20000),
+    headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': window.MOTO_KEY, 'X-Goog-FieldMask': MASK },
+    body: JSON.stringify({
+      origin: { location }, destination: { placeId: dest.id }, intermediates: stops.map(s => ({ placeId: s.id })),
+      travelMode: 'DRIVE', routingPreference: 'TRAFFIC_AWARE', computeAlternativeRoutes: true, units: 'IMPERIAL',
+      polylineQuality: 'HIGH_QUALITY', extraComputations: ['TRAFFIC_ON_POLYLINE'], ...(depart && { departureTime: depart.toISOString() }),
+    }),
+  });
+  const d = await res.json();
+  if (!res.ok) throw new Error(d.error?.message || res.status);
+  used(1);
+  return (d.routes || []).filter(r => r.distanceMeters).map(r => readRoute(r, names, !!depart)).sort((a, b) => estOf(a).moto - estOf(b).moto).slice(0, 3);
+}
+const soon = 2 * MIN;
+async function askTimed(origin) {
+  if (when.mode === 'now') return ask(origin);
+  if (when.mode === 'leave') return ask(origin, when.at - Date.now() > soon ? when.at : null);
+  // Google can't plan a drive backward from an arrival time. So guess when to leave, then correct it once.
+  const leave = min => { const t = new Date(when.at - min * MIN); return t - Date.now() > soon ? t : null; };
+  const guess = trip ? estOf(trip).moto : 45;
+  let list = await ask(origin, leave(guess));
+  if (list.length && Math.abs(estOf(list[0]).moto - guess) > 8) list = await ask(origin, leave(estOf(list[0]).moto));
+  return list;
+}
 async function getRoute() {
   if (!map) return;
   const n = ++job;
-  trips = []; trip = null;
   setFollow(false);
   $('toast').hidden = true;
-  openSteps(false); clearRoute(); drawStart();
+  clearRoute(); drawStart();
   traffic.setMap(null); // the routes carry their own traffic colors
   render('Finding routes…');
   try {
-    const res = await fetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
-      method: 'POST', signal: AbortSignal.timeout(20000),
-      headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': window.MOTO_KEY, 'X-Goog-FieldMask': MASK },
-      body: JSON.stringify({
-        origin: { location: { latLng: { latitude: start.lat, longitude: start.lng } } },
-        destination: { placeId: dest.id },
-        travelMode: 'DRIVE', routingPreference: 'TRAFFIC_AWARE', computeAlternativeRoutes: true, units: 'IMPERIAL', extraComputations: ['TRAFFIC_ON_POLYLINE'],
-      }),
-    });
-    const d = await res.json();
+    const list = await askTimed(start);
     if (n !== job) return;
-    if (!res.ok) throw new Error(d.error?.message || res.status);
-    if (!d.routes?.[0]?.distanceMeters) return render('No road route found. Try another place or start.');
-    const delta = +$('delta').value;
-    trips = d.routes.filter(r => r.distanceMeters).map(readRoute).sort((a, b) => estimate(a, delta).moto - estimate(b, delta).moto).slice(0, 3);
-    trip = trips[0]; // the fastest by motorcycle
+    trips = list; trip = list[0] || null;
+    if (!trip) return render('No road route found. Try another place or start.');
   } catch (e) {
     console.error(e);
-    if (n === job) render('Routing is not answering right now.', true);
+    if (n === job) { trips = []; trip = null; render('Routing is not answering right now.', true); }
     return;
   }
-  drawRoutes();
-  listSteps();
-  render();
-  setTimeout(() => { if (n === job) fit(trips); }, 60); // after the map shrinks to sit above the sheet
+  trip.asked = Date.now();
+  drawRoutes(); render();
+  setTimeout(() => { if (n === job && view === 'plan') fit(trips); }, 60);
 }
-function fit(list) {
-  const box = new google.maps.LatLngBounds();
-  for (const t of list) t.pts.forEach(p => box.extend(p));
-  const wide = innerWidth >= 720;
-  map.fitBounds(box, { top: wide ? 60 : 120, bottom: wide ? 60 : 32, left: wide ? 500 : 32, right: wide ? 60 : 32 });
-}
-function choosing(t) {
-  if (open || t === trip) return;
-  trip = t;
-  drawRoutes(); listSteps(); paint();
-}
+function choosing(t) { if (nav || t === trip) return; trip = t; drawRoutes(); paint(); }
 function endTrip() {
   job++;
-  dest = trip = null; trips = [];
+  stopNav();
+  dest = trip = null; trips = []; stops = []; when = { mode: 'now' };
   clearRoute();
   traffic?.setMap(map);
-  $('q').value = ''; $('clear').hidden = true;
-  openSteps(false);
-  if (gps && start.kind === 'gps') start = gps;
-  render();
+  setView('home');
+  if (gps) { start = gps; me.put(gps); }
+  drawStart(); paint();
 }
+$('shut').onclick = $('end').onclick = endTrip;
 $('retry').onclick = getRoute;
+$('add').onclick = $('ridestop').onclick = () => {
+  if (stops.length >= 3) return toast('You can add up to 3 stops.');
+  openSearch('stop'); $('q').focus();
+};
+$('stops').addEventListener('click', e => { const b = e.target.closest('button'); if (b) { stops.splice(b.dataset.i, 1); getRoute(); } });
 
-/* ---------- Trip sheet ---------- */
+/* ---------- Route picker ---------- */
 const span = min => { const m = Math.max(1, Math.round(min)), h = Math.floor(m / 60); return h ? `${h} hr${m % 60 ? ` ${m % 60} min` : ''}` : `${m} min`; };
-const clock = min => new Date(Date.now() + min * 6e4).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const clock = t => { const d = new Date(t), day = d.toDateString() === new Date().toDateString() ? '' : d.toLocaleDateString([], { weekday: 'short' }) + ' '; return day + d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); };
 const range = (a, b) => [...new Set([Math.round(a), Math.round(b)])].join(' to ');
 let message = '', canRetry = false, shown = '';
-
 function render(text = '', retry = false) { message = text; canRetry = retry; paint(); }
+const leaving = () => when.mode === 'leave' ? Math.max(when.at, Date.now()) : Date.now();
 function paint() {
   const delta = +$('delta').value;
   $('deltaOut').textContent = `+${delta} mph`;
-
-  const live = trip && estimate(trip, delta);
+  const est = trip && estOf(trip);
   $('now').textContent = !trip ? 'Pick a destination to see your speeds.'
-    : [live.slowMiles >= .05 ? `Slow traffic for ${live.slowMiles.toFixed(1)} mi moving ${range(live.low, live.high)} mph. You ride ${range(splitSpeed(live.low, delta), splitSpeed(live.high, delta))} mph.` : 'No slow traffic on this route.',
-      live.openMiles >= .05 && `Open road for ${live.openMiles.toFixed(1)} mi at up to ${OPEN_BIKE} mph.`].filter(Boolean).join(' ');
-
-  $('sheet').hidden = !dest;
+    : [est.slowMiles >= .05 ? `Slow traffic for ${est.slowMiles.toFixed(1)} mi moving ${range(est.low, est.high)} mph. You ride ${range(splitSpeed(est.low, delta), splitSpeed(est.high, delta))} mph.` : 'No slow traffic on this route.',
+      est.openMiles >= .05 && `Open road for ${est.openMiles.toFixed(1)} mi at up to ${OPEN_BIKE} mph.`, trip.future && 'Google gives only the total delay for future trips, so these traffic speeds are a guess.'].filter(Boolean).join(' ');
+  if (nav) return paintNav();
   if (!dest) return;
-  $('wait').textContent = message;
-  $('wait').hidden = !message;
+  $('place').textContent = dest.name;
+  $('when').textContent = when.mode === 'now' ? 'Leave now' : `${when.mode === 'leave' ? 'Leave' : 'Arrive by'} ${clock(when.at)}`;
+  $('stops').innerHTML = stops.map((s, i) => `<li><span>Stop: ${esc(s.name)}</span><button data-i="${i}" aria-label="Remove ${esc(s.name)}">Remove</button></li>`).join('');
+  const late = !message && trip && when.mode === 'arrive' && Date.now() + est.moto * MIN > +when.at + MIN;
+  $('wait').textContent = message || (late ? `You can't make it by ${clock(when.at)}. Leaving now gets you there at ${clock(Date.now() + est.moto * MIN)}.` : '');
+  $('wait').hidden = !$('wait').textContent;
   $('retry').hidden = !canRetry;
-  $('act').hidden = !trip;
-  const html = (open ? [trip] : trips).map(t => {
-    const { moto } = estimate(t, delta), saved = Math.max(0, Math.round(t.car) - Math.round(moto));
-    return `<button data-i="${trips.indexOf(t)}" aria-pressed="${t === trip}">
-      <span><b><small>Moto</small> ${span(moto)}</b><small>${clock(moto)} • ${round(t.miles)} mi${t.name ? ` • ${esc(t.name)}` : ''}</small></span>
-      <span><b><small>Car</small> ${span(t.car)}</b><small>${saved ? `Save ${span(saved)}` : 'Same time'}</small></span></button>`;
+  const ok = trip && !message;
+  $('routes').hidden = $('go').hidden = !ok;
+  if (!ok) return;
+  const html = trips.map((t, i) => {
+    const { moto, car } = estOf(t), saved = Math.max(0, Math.round(car) - Math.round(moto));
+    const time = when.mode === 'arrive' && !late ? `Leave ${clock(when.at - moto * MIN)}` : clock(+leaving() + moto * MIN);
+    return `<button data-i="${i}" aria-pressed="${t === trip}">
+      <span><b><small>Moto</small> ${span(moto)}</b><small>${time} • ${round(t.meters / MILE)} mi${t.name ? ` • ${esc(t.name)}` : ''}</small></span>
+      <span><b>Car ${span(car)}</b><small>${saved ? `Save ${span(saved)}` : 'Same time'}</small></span></button>`;
   }).join('');
-  if (html !== shown) {
+  if (html !== shown || !$('routes').firstChild) {
     const had = $('routes').contains(document.activeElement);
     $('routes').innerHTML = shown = html;
     if (had) $('routes').querySelector('[aria-pressed=true]')?.focus();
   }
 }
 $('routes').addEventListener('click', e => { const b = e.target.closest('button'); if (b) choosing(trips[b.dataset.i]); });
-setInterval(paint, 30000);
-new ResizeObserver(() => document.documentElement.style.setProperty('--sheet', `${$('sheet').offsetHeight}px`)).observe($('sheet'));
+setInterval(paint, 15000);
 
-/* ---------- Steps ---------- */
-const far = m => m >= 161 ? `${(m / MILE).toFixed(1)} mi` : `${Math.max(10, Math.round(m * 3.28084 / 10) * 10)} ft`;
-function arrow(kind = '') {
-  const size = /UTURN/.test(kind) ? 180 : /SHARP/.test(kind) ? 135 : /SLIGHT|RAMP|FORK|MERGE/.test(kind) ? 45 : 90;
-  const deg = /LEFT/.test(kind) ? -size : /RIGHT/.test(kind) ? size : 0;
-  return `<svg class="i" viewBox="0 0 24 24" style="transform:rotate(${deg}deg)"><path d="M12 21V4M5 11l7-7 7 7"/></svg>`;
+/* ---------- Leave at / arrive by ---------- */
+const modeNow = () => document.querySelector('[name=mode]:checked').value;
+const local = d => new Date(d - d.getTimezoneOffset() * MIN).toISOString().slice(0, 16);
+function showTime() { $('atbox').hidden = modeNow() === 'now'; $('timebad').textContent = ''; }
+$('when').onclick = () => {
+  $(`m-${when.mode}`).checked = true;
+  $('at').min = local(new Date());
+  $('at').value = local(when.at || new Date(Math.ceil((Date.now() + 30 * MIN) / (15 * MIN)) * 15 * MIN));
+  showTime();
+  $('timing').showModal();
+};
+$('timing').addEventListener('input', showTime);
+$('timeok').onclick = () => {
+  const mode = modeNow(), at = new Date($('at').value);
+  if (mode !== 'now' && !(at > Date.now())) { $('timebad').textContent = 'Pick a time later than now.'; return; }
+  when = mode === 'now' ? { mode } : { mode, at };
+  $('timing').close();
+  getRoute();
+};
+
+/* ---------- Live directions ---------- */
+const REFRESH = 10 * MIN; // how often to ask Google for new traffic. Each ask uses one of the month's free routes.
+let wake = null, muted = !!prefs.muted;
+async function stayAwake() { try { wake = nav && !document.hidden ? await navigator.wakeLock?.request('screen') : null; } catch {} }
+document.addEventListener('visibilitychange', () => { if (nav && !document.hidden) { stayAwake(); tick(); } });
+
+function startNav() {
+  if (!trip) return;
+  const old = when.mode !== 'now' || start.kind !== 'gps' || Date.now() - (trips[0].asked || 0) > 3 * MIN;
+  when = { mode: 'now' };
+  nav = { pos: 0, joined: false, off: 0, from: gps || start, said: new Set(), fresh: Date.now(), askedAt: 0, busy: false, reached: stops.length };
+  setView('nav');
+  $('more').hidden = true; $('stats').setAttribute('aria-expanded', false);
+  setFollow(true);
+  drawStart(); drawRoutes(); listSteps(); toggleSteps(!gps);
+  stayAwake();
+  speak('Starting route.');
+  if (gps) { tick(); if (old) reroute('fresh'); }
+  else { map.moveCamera({ center: trip.pts[0], zoom: 16 }); paintNav(); toast('Turn on location for live directions.'); }
+}
+function stopNav() {
+  if (!nav) return;
+  nav = null;
+  cancelAnimationFrame(frame); cam = null;
+  wake?.release?.(); wake = null;
+  window.speechSynthesis?.cancel();
+  toggleSteps(false);
+  if (me.el.firstChild) me.el.firstChild.style.transform = '';
+  map.moveCamera({ heading: 0, tilt: 0, zoom: 14 });
+}
+$('go').onclick = startNav;
+
+// Runs on every GPS update.
+function tick() {
+  if (!nav || !gps) return;
+  if (!nav.done) {
+    const limit = Math.max(40, Math.min(gps.acc, 80) * 1.3);
+    let s = snap(trip, gps, nav.pos - 150, nav.pos + 1500);
+    if (s.d > limit) { const all = snap(trip, gps); if (all.d < limit && (all.pos > nav.pos || !nav.joined)) s = all; }
+    nav.on = s.d <= limit;
+    if (nav.on) { nav.joined = true; nav.off = 0; nav.pos = s.pos; nav.at = s; }
+    else {
+      nav.off++;
+      // Leaving a parking lot isn't a wrong turn, so give it some room before the route is joined.
+      if (nav.off >= 3 && (nav.joined || gap(gps, nav.from) > 200)) reroute('off');
+    }
+    while (trip.legEnds.length > 1 && (nav.pos > trip.legEnds[0] - 25 || near(trip.legEnds[0]))) {
+      const s = stops.shift(), m = trip.legEnds.shift();
+      nav.pos = Math.max(nav.pos, m); stopPins.shift()?.hide();
+      if (s) { speak(`You've reached ${s.name}.`); toast(`You've reached ${s.name}.`); }
+    }
+    if (trip.legEnds.length === 1 && (nav.pos > trip.meters - 25 || near(trip.meters))) { nav.done = true; nav.pos = trip.meters; speak('You have arrived.'); }
+    else {
+      if (Date.now() - nav.fresh > REFRESH && timeLeft(estOf(trip), nav.pos).moto > 5) reroute('fresh');
+      if (nav.on) prompt();
+    }
+  }
+  const spot = nav.on ? nav.at : gps, heading = nav.on && nav.at.bearing >= 0 ? nav.at.bearing : gps.heading || 0;
+  if (nav.on && doneLine) doneLine.setPath([...trip.pts.slice(0, nav.at.i), nav.at]);
+  glide(spot, heading);
+  paintNav();
+}
+// Close to a stop in a straight line counts too, since parking is rarely right on the route.
+const near = m => m - nav.pos < 400 && gps.speed < 4 && gap(gps, trip.pts[Math.max(0, trip.at.findIndex(x => x >= m - 1))]) < 50;
+
+async function reroute(why) {
+  const wait = why === 'stop' ? 0 : 20000;
+  if (!nav || nav.busy || !gps || Date.now() - nav.askedAt < wait) return;
+  const me0 = nav, old = trip, pos = nav.pos;
+  nav.busy = true; nav.askedAt = Date.now();
+  if (why !== 'fresh') toast(why === 'off' ? 'Rerouting…' : 'Adding your stop…');
+  try {
+    const list = await ask(gps);
+    if (nav !== me0) return;
+    let pick = list[0];
+    if (why === 'fresh' && pick) {
+      // Stay on the road the rider picked. Only the times and traffic should change.
+      const same = t => { let hit = 0, n = 0; for (let i = 0; i < t.pts.length; i += Math.ceil(t.pts.length / 60)) { n++; if (snap(old, t.pts[i], pos - 200).d < 60) hit++; } return hit / n; };
+      const best = list.map(t => ({ t, s: same(t) })).sort((a, b) => b.s - a.s)[0];
+      pick = best.s > .7 ? best.t : null;
+    }
+    nav.fresh = Date.now();
+    if (pick) {
+      trip = pick; trips = [pick];
+      nav.pos = 0; nav.off = 0; nav.from = gps; nav.at = null; nav.on = false;
+      if (why !== 'fresh') nav.joined = false;
+      drawRoutes(); listSteps();
+    }
+    if (why !== 'fresh') $('toast').hidden = true;
+  } catch (e) {
+    console.error(e);
+    if (why !== 'fresh') toast('No connection. Still using your last route.');
+  }
+  if (nav === me0) { nav.busy = false; tick(); }
+}
+
+/* Camera: glides between GPS updates and turns with the road. */
+let frame, cam = null;
+const calm = matchMedia('(prefers-reduced-motion:reduce)');
+function glide(spot, heading) {
+  me.put(cam || spot);
+  const kmh = (gps.speed || 0) * 3.6, zoom = kmh > 80 ? 15.5 : kmh > 45 ? 16.3 : 17.3;
+  const a = cam || { lat: spot.lat, lng: spot.lng, heading, zoom }, t0 = performance.now();
+  const jump = calm.matches || !cam || gap(a, spot) > 400, turn = turnBy(a.heading, heading);
+  cancelAnimationFrame(frame);
+  const step = now => {
+    if (!nav) return;
+    const f = jump ? 1 : Math.min(1, (now - t0) / 1000);
+    cam = { lat: a.lat + (spot.lat - a.lat) * f, lng: a.lng + (spot.lng - a.lng) * f, heading: (a.heading + turn * f + 360) % 360, zoom: a.zoom + (zoom - a.zoom) * f };
+    const turns = map.getRenderingType?.() === 'VECTOR';
+    if (follow) {
+      // Keep the rider in the lower part of the map that's still showing, so more road ahead is visible.
+      const z = turns ? cam.zoom : Math.round(zoom), top = $('banner').getBoundingClientRect().bottom, low = innerWidth >= 720 ? innerHeight : $('card').getBoundingClientRect().top;
+      const px = top + (low - top) * (turns ? .72 : .5) - innerHeight / 2;
+      const up = px * 156543 * Math.cos(cam.lat * RAD) / 2 ** z;
+      map.moveCamera({ center: ahead(cam, turns ? cam.heading : 0, up), zoom: z, heading: turns ? cam.heading : 0, tilt: 0 });
+    }
+    me.put(cam);
+    me.el.firstChild.style.transform = `rotate(${cam.heading - (turns ? map.getHeading() || 0 : 0)}deg)`;
+    if (f < 1) frame = requestAnimationFrame(step);
+  };
+  frame = requestAnimationFrame(step);
+}
+
+/* What's next */
+const nextStep = () => { const i = trip.steps.findIndex((s, i) => i && s.a > nav.pos + 6); return i < 0 ? trip.steps.length - 1 : i; };
+const feet = m => m >= 305 ? `${(m / MILE).toFixed(1)} mi` : `${Math.max(10, Math.round(m * 3.28084 / 50) * 50 || 10)} ft`;
+function arrow(kind) {
+  if (kind === 'ARRIVE') return ICON.pin;
+  const left = /LEFT/.test(kind);
+  if (/UTURN/.test(kind)) return svg(`<g${left ? '' : ' transform="matrix(-1 0 0 1 24 0)"'}><path d="M18 21V9a5 5 0 0 0-10 0v7M4 12l4 4 4-4"/></g>`);
+  if (/ROUNDABOUT/.test(kind)) return svg('<circle cx="12" cy="10" r="4.5"/><path d="M12 22v-7.5M15.5 7 20 3M16 3h4v4"/>');
+  if (/SLIGHT|RAMP|FORK|MERGE|SHARP/.test(kind)) return svg('<path d="M12 21V4M5 11l7-7 7 7"/>', (left ? -1 : /RIGHT/.test(kind) ? 1 : 0) * (/SHARP/.test(kind) ? 135 : 40));
+  if (/LEFT|RIGHT/.test(kind)) return svg(`<g${left ? '' : ' transform="matrix(-1 0 0 1 24 0)"'}><path d="M18 21v-7a5 5 0 0 0-5-5H4M9 4 4 9l5 5"/></g>`);
+  return svg('<path d="M12 21V4M5 11l7-7 7 7"/>');
+}
+let bannerKey = '';
+function paintNav() {
+  if (!nav || !trip) return;
+  const i = nextStep(), s = trip.steps[i], after = trip.steps[i + 1], lost = !nav.done && gps && !nav.on;
+  $('dist').textContent = nav.done || lost ? '' : feet(Math.max(0, s.a - nav.pos));
+  $('dist').hidden = !$('dist').textContent;
+  $('text').textContent = nav.done ? `You've arrived at ${dest.name}` : lost ? 'Proceed to the route' : s.text;
+  const then = nav.done ? null : lost ? s : after, key = [nav.done, lost, s.kind, s.text, then?.text].join();
+  if (key !== bannerKey) {
+    bannerKey = key;
+    $('icon').innerHTML = nav.done ? ICON.pin : lost ? ICON.join : arrow(s.kind);
+    $('then').innerHTML = then ? `${arrow(then.kind)}<span>${esc(then.text)}</span>` : '';
+  }
+  const t = timeLeft(estOf(trip), nav.pos), min = nav.done ? 0 : Math.max(1, Math.round(t.moto)), saved = Math.round(t.car) - Math.round(t.moto);
+  $('arrival').textContent = clock(Date.now() + min * MIN).replace(/ [AP]M$/i, '');
+  $('left').textContent = min < 60 ? min : `${Math.floor(min / 60)}:${String(min % 60).padStart(2, '0')}`;
+  $('unit').textContent = min < 60 ? 'min' : 'hr';
+  $('far').textContent = round((trip.meters - nav.pos) / MILE);
+  $('versus').textContent = nav.done ? '' : `By car: ${clock(Date.now() + t.car * MIN)}${saved > 0 ? ` • You save ${span(saved)}` : ''}`;
 }
 function listSteps() {
-  $('steps').firstElementChild.innerHTML = trip.steps.map((s, i) => {
-    const [text, ...more] = (s.navigationInstruction?.instructions || 'Continue').split('\n');
-    return `<li><button data-i="${i}">${arrow(s.navigationInstruction?.maneuver)}<span>${esc(text)}<small>${[far(s.distanceMeters || 0), ...more.map(esc)].join(' • ')}</small></span></button></li>`;
-  }).join('');
-  $('steps').scrollTop = 0;
+  $('steps').innerHTML = trip.steps.map(s => `<li>${arrow(s.kind)}<span>${esc(s.text)}<small>${[s.b > s.a && feet(s.b - s.a), ...s.more.map(esc)].filter(Boolean).join(' • ')}</small></span></li>`).join('');
 }
-$('steps').addEventListener('click', e => {
-  const b = e.target.closest('button');
-  if (!b) return;
-  const { latitude: lat, longitude: lng } = trip.steps[b.dataset.i].startLocation.latLng;
-  setFollow(false);
-  map.setZoom(16); map.setCenter({ lat, lng });
-  if (innerWidth >= 720) map.panBy(-230, 0); else map.panBy(0, -40);
-});
+function toggleSteps(yes) {
+  $('steps').hidden = !yes;
+  $('turn').setAttribute('aria-expanded', yes);
+  if (yes && nav) $('steps').children[nextStep()]?.scrollIntoView({ block: 'start' });
+}
+$('turn').onclick = () => toggleSteps($('steps').hidden);
+$('stats').onclick = () => { $('more').hidden = !$('more').hidden; $('stats').setAttribute('aria-expanded', !$('more').hidden); };
+$('over').onclick = () => { setFollow(false); toggleSteps(false); fit([trip], Math.max(0, (nav.at?.i || 1) - 1)); };
 
-let open = false;
-const tall = () => Math.round(Math.max(120, Math.min(innerHeight * .46, innerHeight - 370)));
-function openSteps(yes) {
-  open = yes && !!trip;
-  $('steps').style.height = open ? `${tall()}px` : '0';
-  $('steps').inert = !open;
-  $('go').textContent = open ? 'Back to routes' : 'Start';
-  $('go').setAttribute('aria-expanded', open);
+/* Voice */
+const LONG = { Ave: 'Avenue', Blvd: 'Boulevard', Rd: 'Road', Dr: 'Drive', Hwy: 'Highway', Fwy: 'Freeway', Expy: 'Expressway', Pkwy: 'Parkway', Ln: 'Lane', Ct: 'Court', St: 'Street', N: 'North', S: 'South', E: 'East', W: 'West' };
+function speak(text) {
+  if (muted || !window.speechSynthesis) return;
+  const u = new SpeechSynthesisUtterance(text.replace(/\bSt(?= [A-Z][a-z])/g, 'Saint').replace(/\b(Ave|Blvd|Rd|Dr|Hwy|Fwy|Expy|Pkwy|Ln|Ct|St|[NSEW])\b/g, w => LONG[w]));
+  u.lang = 'en-US';
+  speechSynthesis.speak(u);
 }
-// Opening the steps locks in the picked route. Closing them brings the other choices back.
-function go(yes) {
-  if (!trip || yes === open) return openSteps(open);
-  openSteps(yes);
-  drawRoutes(); paint();
-  const n = job;
-  setTimeout(() => { // after the sheet settles
-    if (n !== job || !trip) return;
-    if (!open) return fit(trips);
-    const { lat, lng } = start.kind === 'gps' ? gps : start;
-    map.setZoom(15); map.setCenter({ lat, lng });
-    setFollow(start.kind === 'gps');
-  }, 320);
+// Speaks twice per turn: once with time to change lanes, once right before it.
+function prompt() {
+  const s = trip.steps[nextStep()], d = s.a - nav.pos, v = Math.max(5, gps.speed || 0), end = trip.pts[Math.max(0, trip.at.findIndex(x => x >= s.a - 1))];
+  const key = `${s.text}${end.lat.toFixed(3)}${end.lng.toFixed(3)}`, close = d < Math.max(45, v * 7);
+  if (nav.said.has(key + 1) || (!close && (d > Math.max(250, v * 35) || nav.said.has(key)))) return;
+  nav.said.add(key);
+  if (close) nav.said.add(key + 1);
+  if (close && s.kind === 'ARRIVE') return; // arriving has its own message
+  speak(close ? s.text : `In ${d > 1200 ? `${Math.round(d / MILE)} mile` + (d > 1.5 * MILE ? 's' : '') : d > 600 ? 'half a mile' : d > 320 ? 'a quarter mile' : `${Math.round(d * 3.28 / 100) * 100} feet`}, ${s.text}`);
 }
-$('go').onclick = () => go(!open);
-addEventListener('resize', () => { if (open) openSteps(true); });
-$('gear').onclick = () => { closeList(); $('moto-settings').showModal(); };
-
-// Drag the top of the sheet. A tap on the handle toggles.
-{
-  let y0 = null, h0 = 0, moved = false;
-  const grip = $('grip'), steps = $('steps');
-  grip.addEventListener('pointerdown', e => {
-    if (e.target.closest('#retry')) return;
-    y0 = e.clientY; h0 = steps.offsetHeight; moved = false;
-    grip.setPointerCapture(e.pointerId);
-  });
-  grip.addEventListener('pointermove', e => {
-    if (y0 === null || !trip) return;
-    const dy = y0 - e.clientY;
-    if (Math.abs(dy) > 6) moved = true;
-    if (moved) { steps.classList.add('drag'); steps.style.height = `${Math.max(0, Math.min(tall(), h0 + dy))}px`; }
-  });
-  const end = e => {
-    if (y0 === null) return;
-    const dy = y0 - e.clientY; y0 = null;
-    steps.classList.remove('drag');
-    if (moved) go(Math.abs(dy) > 40 ? dy > 0 : open);
-    else if (e.type === 'pointerup' && e.clientY < grip.getBoundingClientRect().top + 44) go(!open);
-  };
-  grip.addEventListener('pointerup', end);
-  grip.addEventListener('pointercancel', end);
-  $('handle').addEventListener('click', e => { if (e.detail === 0) go(!open); }); // keyboard
+function paintMute() {
+  $('mute').innerHTML = svg(`<path d="M11 5 6 9H3v6h3l5 4Z" fill="currentColor"/>${muted ? '<path d="m4 3 17 18"/>' : '<path d="M15 9a4 4 0 0 1 0 6M18 6a8 8 0 0 1 0 12"/>'}`);
+  $('mute').setAttribute('aria-pressed', !muted);
 }
+$('mute').onclick = () => { muted = !muted; prefs.muted = muted; save('moto-eta', prefs); paintMute(); if (muted) window.speechSynthesis?.cancel(); else speak('Voice on.'); };
 
 /* ---------- Settings ---------- */
-$('done').onclick = () => $('moto-settings').close();
-$('moto-settings').addEventListener('click', e => { if (e.target === $('moto-settings') && e.clientY < $('moto-settings').getBoundingClientRect().top) $('moto-settings').close(); });
-$('moto-settings').addEventListener('input', () => {
+$('gear').onclick = () => { paint(); paintQuota(); $('settings').showModal(); };
+$('setok').onclick = () => $('settings').close();
+$('settings').addEventListener('input', () => {
+  prefs.delta = $('delta').value;
+  const look = document.querySelector('[name=look]:checked').value, changed = look !== (prefs.look || 'auto');
+  prefs.look = look;
+  save('moto-eta', prefs);
   paint();
-  save('moto-eta', { delta: $('delta').value });
+  if (changed) location.reload(); // the map can only pick its colors when it starts
 });
+for (const d of document.querySelectorAll('dialog')) d.addEventListener('click', e => { if (e.target === d && e.clientY < d.getBoundingClientRect().top) d.close(); });
 // iOS ignores user-scalable=no, so stop pinch zoom of the page itself. The map handles its own pinch.
 for (const t of ['gesturestart', 'gesturechange']) document.addEventListener(t, e => e.preventDefault());
 
-paint(); openSteps(false);
+paintMute(); paint(); measure();
 startMap().catch(e => { console.error(e); toast('Google Maps did not load. Check your connection and reload.', true); });
