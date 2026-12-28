@@ -963,5 +963,24 @@ for (const d of document.querySelectorAll('dialog')) d.addEventListener('click',
 // iOS ignores user-scalable=no, so stop pinch zoom of the page itself. The map handles its own pinch.
 for (const t of ['gesturestart', 'gesturechange']) document.addEventListener(t, e => e.preventDefault());
 
+/* ---------- Updates ---------- */
+// A Home Screen app can hold on to an old copy for a long time. So each time it's opened, look for a newer
+// version and load it, but only from the main screen, never in the middle of a search or a ride.
+const VERSION = +/v=(\d+)/.exec(document.querySelector('script[src^="app.js"]')?.src)?.[1] || 0;
+let checked = 0;
+async function checkUpdate() {
+  if (document.hidden || view !== 'home' || Date.now() - checked < MIN) return;
+  checked = Date.now();
+  try {
+    const res = await fetch(location.pathname, { cache: 'reload' }), v = +/app\.js\?v=(\d+)/.exec(await res.text())?.[1];
+    // Try each new version once, so a bad connection can't cause a reload loop.
+    if (!(v > VERSION) || +sessionStorage.getItem('moto-eta-tried') === v || view !== 'home' || document.querySelector('dialog[open]')) return;
+    sessionStorage.setItem('moto-eta-tried', v);
+    location.reload();
+  } catch {}
+}
+document.addEventListener('visibilitychange', checkUpdate);
+addEventListener('pageshow', checkUpdate);
+
 paintMute(); paintSpots(); paint(); measure(); label();
 startMap().catch(e => { console.error(e); toast('Google Maps did not load. Check your connection and reload.', true); });
